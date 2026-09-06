@@ -20,7 +20,7 @@ pub use publication_service::PublicationService;
 pub use ai_service::{AiService, ChatCompletionRequest, MessageWithContent};
 pub use scheduler::Scheduler;
 use tokio::time::Instant;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use utilites::Date;
 
 use crate::scheduler::ShedulerNew;
@@ -72,6 +72,12 @@ impl SummarizationService
                 .unwrap_or(Vec::new());
             for doc in documents
             {
+                //добавить лимит по страницам чтобы не упал llama по лимитам токенов
+                if doc.pages_count as usize > self.configuration.max_pages_count
+                {
+                    warn!("Document {} has {} pages, skipping because it exceeds the max pages count of {}", doc.eo_number, doc.pages_count, self.configuration.max_pages_count);
+                    continue;
+                }
                 let _ = self.process_document(doc).await
                     .inspect_err(|e| error!("{e}"));
             }

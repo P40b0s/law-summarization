@@ -63,10 +63,19 @@ class MyApp extends StatelessWidget
       ],
       builder: (context, child) => ToastOverlay(child: child!),
       home: Scaffold(
-        appBar: AppBar(title: const Text('Проверка документов сервиса суммаризации'), shape: Border.all( color: Colors.black, width: 2.0),
-        actions: [
-                    TaskProgressStatus(),
-                    HealthStatus(),
+        appBar: AppBar(
+          title: const Text('Проверка документов сервиса суммаризации'), 
+          shape: Border(bottom: BorderSide(color: Theme.of(context).colorScheme.primary)),
+          leadingWidth: 100,
+          leading: 
+            Row(
+              children: [
+                TaskProgressStatus(),
+                HealthStatus(),
+              ],
+            ),
+          actions: [
+                    
                     IconButton(
                       icon: Icon(currentMode.isDark ? Icons.wb_sunny : Icons.nightlight_round),
                       onPressed: () 

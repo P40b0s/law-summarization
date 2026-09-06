@@ -77,32 +77,13 @@ class _DocumentsListState extends State<DocumentsList>
                     onTap: () => context.appServices.documentsService.selectDocument(document),
                     child:  ListTile(
                       key: ValueKey(document.docId),
-                      title: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                             Text(document.eoNumber),
-                             Row(
-                              children: [
-                                _checkedIcon(document),
-                                //SizedBox(width: 8,),
-                                //_unloadedIcon(document),
-                              ],
-                             )
-                        ],
-                      ),
-                   
-                      subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start, // Выравнивание текста по левому краю
-                      mainAxisSize: MainAxisSize.min,   
-                      children: 
-                      [
-
-                          Text(document.complexName,
+                      trailing: _checkedIcon(document),
+                      subtitle: Text(document.eoNumber),
+                      title: Text(document.complexName,
+                            style: TextStyle(fontSize: 14),
                             softWrap: true, // Включает перенос слов (true по умолчанию)
                             maxLines: 5,    // Максимальное количество строк (опционально)
                             overflow: TextOverflow.ellipsis),
-                      ]),
                     
                     )
                   )

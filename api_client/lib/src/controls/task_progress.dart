@@ -100,13 +100,13 @@ class ProgressIcon extends StatelessWidget {
   final Color backgroundColor;
   final Color progressColor;
   final double size;
-
+//FIXME не обновляется общее количество!
   const ProgressIcon({
     super.key,
     required this.icon,
     this.backgroundColor = Colors.grey,
     this.progressColor = Colors.green,
-    this.size = 48.0,
+    this.size = 64.0,
   });
 
   @override
@@ -115,18 +115,22 @@ class ProgressIcon extends StatelessWidget {
     return Tooltip(
       // Задаем небольшую задержку перед появлением при наведении мыши
       waitDuration: const Duration(milliseconds: 300),
+      
       // Используем richMessage и WidgetSpan для отображения кастомных виджетов
       richMessage: WidgetSpan(
         child: Padding(
           padding: const EdgeInsets.all(8.0), // Отступы внутри тултипа
-          child: Column(
-            mainAxisSize: MainAxisSize.min, // Чтобы тултип не растягивался на весь экран
-            children: [
-              TaskProgress(provider: context.appServices.taskProgressService.docsProvider),
-              const SizedBox(height: 8), // Небольшой отступ между прогресс-барами
-              TaskProgress(provider: context.appServices.taskProgressService.pagesProvider),
-            ],
-          ),
+          child: SizedBox(
+            width: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min, // Чтобы тултип не растягивался на весь экран
+              children: [
+                TaskProgress(provider: context.appServices.taskProgressService.docsProvider),
+                const SizedBox(height: 8), // Небольшой отступ между прогресс-барами
+                TaskProgress(provider: context.appServices.taskProgressService.pagesProvider),
+              ],
+            ),
+          )
         ),
       ),
       child: SizedBox(
@@ -136,15 +140,23 @@ class ProgressIcon extends StatelessWidget {
           alignment: Alignment.center,
           children: [
             // 1. Фоновая иконка
-            Icon(
-              icon,
-              size: size,
-              color: backgroundColor,
+            ListenableBuilder(
+              listenable: context.appServices.taskProgressService.docsProvider,
+              builder: (context, child) 
+              {
+                return Icon(
+                  context.appServices.taskProgressService.docsProvider.inProgress ? Icons.factory : Icons.memory,
+                  size: size,
+                  color: backgroundColor,
+                );
+              }
             ),
+           
             // 2. Иконка прогресса
             ListenableBuilder(
               listenable: context.appServices.taskProgressService.docsProvider,
-              builder: (context, child) {
+              builder: (context, child) 
+              {
                 return ClipRect(
                   // Обрезаем вторую иконку по горизонтали в зависимости от прогресса
                   clipper: _LeftToRightClipper(context.appServices.taskProgressService.docsProvider.barProgress),

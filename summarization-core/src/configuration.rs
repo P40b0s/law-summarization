@@ -20,6 +20,9 @@ pub struct CoreConfiguration
     pub publication_api_url: String,
     #[serde(default = "publication_base_url")]
     pub publication_base_url: String,
+    //максимальное количество страниц в документе которые будет обрабатывать сервис
+    #[serde(default = "max_pages_count")]
+    pub max_pages_count: usize,
 }
 
 pub fn document_types() -> Vec<String>
@@ -58,6 +61,10 @@ pub fn check_period_min() -> usize
 {
     5
 }
+pub fn max_pages_count() -> usize
+{
+    300
+}
 pub fn retro_days_period() -> usize
 {
     5
@@ -89,7 +96,8 @@ impl Default for CoreConfiguration
             check_period_min: check_period_min(),
             retro_days_period: retro_days_period(),
             publication_api_url: publication_api_url(),
-            publication_base_url: publication_base_url()
+            publication_base_url: publication_base_url(),
+            max_pages_count: max_pages_count(),
         }
     }
 }

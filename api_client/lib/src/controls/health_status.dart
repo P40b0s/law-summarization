@@ -9,6 +9,7 @@ class HealthStatus extends StatelessWidget
   @override
   Widget build(BuildContext context) 
   {
+    const double size = 36.0;
      return ListenableBuilder(
       listenable: context.appServices.healthService.provider,
       builder: (_, _)
@@ -17,7 +18,7 @@ class HealthStatus extends StatelessWidget
         {
           return Tooltip(
             message: "Проверка сервера в процессе...",
-            child: Icon(Icons.hourglass_empty ,color: Colors.white70,)
+            child: Icon(Icons.hourglass_empty, size: size ,color: const Color.fromARGB(179, 252, 193, 0),)
             );
         }
         else if(context.appServices.healthService.provider.alive)
@@ -26,14 +27,14 @@ class HealthStatus extends StatelessWidget
           {
             return Tooltip(
                     message: "Сервер в процессе обработки: ${context.appServices.healthService.provider.formattedDate}",
-                    child: Icon(Icons.hourglass_empty ,color: const Color.fromARGB(255, 240, 216, 83),)
+                    child: Icon(Icons.hourglass_empty, size: size  ,color: const Color.fromARGB(255, 240, 216, 83),)
                     );
           }
           else
           {
             return Tooltip(
                     message: "Сервер доступен на ${context.appServices.healthService.provider.formattedDate}",
-                    child: Icon(Icons.signal_wifi_4_bar ,color: Colors.lightGreen,)
+                    child: Icon(Icons.power_rounded, size: size ,color: Colors.lightGreen,)
                     );
           }
           
@@ -42,7 +43,7 @@ class HealthStatus extends StatelessWidget
         {
           return Tooltip(
             message: "Сервер не доступен с ${context.appServices.healthService.provider.formattedDate}",
-            child: Icon(Icons.signal_wifi_off ,color: Colors.redAccent,)
+            child: Icon(Icons.power_off_sharp, size: size ,color: Colors.redAccent,)
             );
         }
       }
