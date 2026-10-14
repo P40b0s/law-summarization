@@ -20,15 +20,30 @@ class DocumentsListProvider extends ChangeNotifier
   bool getIsSelected(Document doc) => _isSelected == doc.docId;
   //Color getColor(Document doc) => _colorMap[doc.docId] ?? Colors.transparent;
   //Color getSelectedColor(Document doc) => _isSelected == doc.docId ? const Color.fromARGB(255, 211, 248, 236) : const Color.fromARGB(255, 255, 255, 255);
+  final Set<String> _saving = {};
+  ///Документ отправлен на сохранение и ждет ответа сервера
+  bool isSaving(String docId) => _saving.contains(docId);
   DocumentsListProvider();
+
+  void setSaving(String docId, bool saving)
+  {
+    final changed = saving ? _saving.add(docId) : _saving.remove(docId);
+    if (changed) notifyListeners();
+  }
 
   void setLoading(bool v) { _isLoading = v; notifyListeners(); }
   //TODO если добавиться еще какая то логика сделать отдельный метод _mutate и добавить все туда
   void setData(List<Document> documents, DateTime selectedDate) 
   {  
     //_colorMap.clear();
+    //при обновлении того же дня выбранный документ остается выбранным
+    final sameDate = _selectedDate != null && DateUtils.isSameDay(_selectedDate, selectedDate);
+    if (!sameDate || !documents.any((d) => d.docId == _isSelected))
+    {
+      _isSelected = null;
+    }
     _documents = documents;
-    _isSelected = null;
+    _isLoading = false;
     // for (var doc in documents) 
     // {
     //   _setColor(doc);

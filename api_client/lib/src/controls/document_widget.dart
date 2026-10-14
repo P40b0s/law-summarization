@@ -159,17 +159,27 @@ class _DocumentWidgetState extends State<DocumentWidget>
               children: [
                 // Чекбокс
                 _buildCheckedTimeWidget(),
-                ElevatedButton.icon(
-                    icon: const Icon(Icons.save),
-                    onPressed: () =>  _notifyDocumentChanged(context),
-                    label: const Text('Сохранить'),
-                    style: ElevatedButton.styleFrom(
-                      textStyle: TextStyle(fontFamily: 'Roboto'),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.all(Radius.circular(8)),
+                ListenableBuilder(
+                  listenable: context.appServices.documentsService.provider,
+                  builder: (context, _)
+                  {
+                    final saving = context.appServices.documentsService.provider.isSaving(widget.document.docId);
+                    return ElevatedButton.icon(
+                      icon: saving
+                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.save),
+                      //повторная отправка пока ждем ответ сервера не нужна
+                      onPressed: saving ? null : () =>  _notifyDocumentChanged(context),
+                      label: Text(saving ? 'Сохранение...' : 'Сохранить'),
+                      style: ElevatedButton.styleFrom(
+                        textStyle: TextStyle(fontFamily: 'Roboto'),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.all(Radius.circular(8)),
+                        ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
+                ),
               ],
             )
            

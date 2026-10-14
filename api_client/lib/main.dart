@@ -1,10 +1,9 @@
 import 'dart:io' as AppExitResponse;
 
 import 'package:api_client/src/controls/document_widget.dart';
-import 'package:api_client/src/controls/health_status.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/controls/left_panel.dart';
-import 'package:api_client/src/controls/task_progress.dart';
+import 'package:api_client/src/controls/service_status.dart';
 import 'package:api_client/src/controls/toast.dart';
 import 'package:api_client/src/events/documents_events.dart';
 import 'package:api_client/src/providers/error_provider.dart';
@@ -66,14 +65,7 @@ class MyApp extends StatelessWidget
         appBar: AppBar(
           title: const Text('Проверка документов сервиса суммаризации'), 
           shape: Border(bottom: BorderSide(color: Theme.of(context).colorScheme.primary)),
-          leadingWidth: 100,
-          leading: 
-            Row(
-              children: [
-                TaskProgressStatus(),
-                HealthStatus(),
-              ],
-            ),
+          leading: const ServiceStatus(),
           actions: [
                     
                     IconButton(

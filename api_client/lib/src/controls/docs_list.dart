@@ -77,6 +77,7 @@ class _DocumentsListState extends State<DocumentsList>
                     onTap: () => context.appServices.documentsService.selectDocument(document),
                     child:  ListTile(
                       key: ValueKey(document.docId),
+                      leading: _statusIcon(document),
                       trailing: _checkedIcon(document),
                       subtitle: Text(document.eoNumber),
                       title: Text(document.complexName,
@@ -98,6 +99,25 @@ class _DocumentsListState extends State<DocumentsList>
         }
       }
       );
+  }
+
+  Widget? _statusIcon(Document doc)
+  {
+    switch (doc.status)
+    {
+      case DocumentStatus.done:
+        return null;
+      case DocumentStatus.failed:
+        return Tooltip(
+          message: 'Ошибка обработки (попыток: ${doc.attempts}): ${doc.error ?? ''}',
+          child: Icon(Icons.error_outline, color: Colors.red,),
+        );
+      case DocumentStatus.skipped:
+        return Tooltip(
+          message: 'Не обработан: ${doc.error ?? ''}',
+          child: Icon(Icons.block, color: Colors.orange,),
+        );
+    }
   }
 
   Widget _checkedIcon(Document doc)

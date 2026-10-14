@@ -17,7 +17,7 @@ class HealthService
 
   void _onResponse(RustSignalPack<ServiceHealth> pack) 
   {
-    provider.changeState(pack.message.alive, pack.message.busy);
+    provider.changeState(pack.message.alive, pack.message.llamaAlive, pack.message.busy);
   }
   
   Future<void> dispose() async 

@@ -9,6 +9,9 @@ class DocumentsProgressProvider extends Progress
 class PagesProgressProvider extends Progress
 {
   PagesProgressProvider({super.titleText = "Прогресс обработки страниц"});
+  ///все страницы распознаны, модель составляет краткое содержание
+  @override
+  String? get stageText => inProgress && count > 0 && progress == count ? 'Составление краткого содержания...' : null;
 }
 
 
@@ -27,6 +30,8 @@ abstract class Progress extends ChangeNotifier
   String titleText;
   bool _inProgress = false;
   bool get inProgress => _inProgress;
+  ///текущий этап обработки, если его нужно показать под полосой прогресса
+  String? get stageText => null;
   Progress({required this.titleText})
   {
     _animationController = AnimationController(

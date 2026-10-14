@@ -8,6 +8,7 @@ class CalendarService
 {
   final CalendarProvider provider = CalendarProvider();
   late final StreamSubscription _sub;
+  late final StreamSubscription _dateUpdatedSub;
   final EventBus _eventBus;
   late final StreamSubscription _nextDateSelectEventSub;
   late final StreamSubscription _prevDateSelectEventSub;
@@ -16,6 +17,8 @@ class CalendarService
   CalendarService({required this._eventBus}) 
   {
     _sub = CalendarResponse.rustSignalStream.listen((pack) => _onResponse(pack));
+    //сервер обработал документ - обновляем счетчики дня
+    _dateUpdatedSub = CalendarDateUpdated.rustSignalStream.listen((pack) => provider.updateDates([MapEntry(pack.message.date, pack.message.state)]));
     _nextDateSelectEventSub = _eventBus.calendarEvents.nextDateEvent.listen(_onNextDateEvent);
     _prevDateSelectEventSub = _eventBus.calendarEvents.previousDateEvent.listen(_onPrevDateEvent);
     CalendarRequest(from: provider.formatter.format(provider.minDate)).sendSignalToRust();
@@ -70,6 +73,7 @@ class CalendarService
   Future<void> dispose() async 
   {
     await _sub.cancel();
+    await _dateUpdatedSub.cancel();
     _nextDateSelectEventSub.cancel();
     _prevDateSelectEventSub.cancel();
     provider.dispose();

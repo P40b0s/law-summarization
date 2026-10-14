@@ -22,9 +22,11 @@ impl Into<shared::PageRequest> for PageRequest
     }
 }
 
+/// PNG страницы передается бинарной частью сигнала
 #[derive(Serialize, RustSignalBinary)]
 pub struct PageResponse
 {
+    pub doc_id: String,
     pub page_number: i32,
 }
 
@@ -34,15 +36,22 @@ pub struct CalendarRequest
 {
     pub from: String,
 }
-impl Into<shared::CalendarRequest> for CalendarRequest
+impl TryFrom<CalendarRequest> for shared::CalendarRequest
 {
-    fn into(self) -> shared::CalendarRequest 
+    type Error = anyhow::Error;
+    fn try_from(value: CalendarRequest) -> Result<Self, Self::Error> 
     {
-        shared::CalendarRequest 
+        Ok(shared::CalendarRequest 
         {
-            from: self.from.parse().unwrap_or(Date::now())
-        }
+            from: parse_date(&value.from)?
+        })
     }
+}
+
+/// Разбор даты пришедшей из Dart, некорректная дата - ошибка, а не подстановка текущей даты
+fn parse_date(value: &str) -> anyhow::Result<Date>
+{
+    Date::parse(value).ok_or_else(|| anyhow::anyhow!("Некорректный формат даты: `{}`", value))
 }
 #[derive(Serialize, Deserialize, RustSignal)]
 pub struct CalendarResponse
@@ -50,13 +59,13 @@ pub struct CalendarResponse
     pub dates: HashMap<String, DateState>
 }
 
-impl Into<CalendarResponse> for shared::CalendarResponse
+impl From<shared::CalendarResponse> for CalendarResponse
 {
-    fn into(self) -> CalendarResponse 
+    fn from(value: shared::CalendarResponse) -> Self 
     {
         CalendarResponse 
         { 
-            dates: self.dates.into_iter().map(|d| (d.0, d.1.into())).collect()
+            dates: value.dates.into_iter().map(|d| (d.0, d.1.into())).collect()
         }
     }
 }
@@ -87,14 +96,15 @@ pub struct DocumentPublicationDateRequest
 {
     pub publication_date: String,
 }
-impl Into<shared::DocumentPublicationDateRequest> for DocumentPublicationDateRequest
+impl TryFrom<DocumentPublicationDateRequest> for shared::DocumentPublicationDateRequest
 {
-    fn into(self) -> shared::DocumentPublicationDateRequest 
+    type Error = anyhow::Error;
+    fn try_from(value: DocumentPublicationDateRequest) -> Result<Self, Self::Error> 
     {
-        shared::DocumentPublicationDateRequest
+        Ok(shared::DocumentPublicationDateRequest
         {
-            publication_date: Date::parse(self.publication_date).unwrap_or(Date::now())
-        }
+            publication_date: parse_date(&value.publication_date)?
+        })
     }
 }
 #[derive(Serialize, Deserialize, RustSignal)]
@@ -103,14 +113,14 @@ pub struct DocumentPublicationDateResponse
     pub documents: Vec<Document>,
     pub selected_date: String,
 }
-impl Into<DocumentPublicationDateResponse> for shared::DocumentPublicationDateResponse
+impl From<shared::DocumentPublicationDateResponse> for DocumentPublicationDateResponse
 {
-    fn into(self) -> DocumentPublicationDateResponse 
+    fn from(value: shared::DocumentPublicationDateResponse) -> Self 
     {
         DocumentPublicationDateResponse
         {
-            documents: self.documents.into_iter().map(|d| d.into()).collect(),
-            selected_date: self.selected_date.format(utilites::DateFormat::SerializeDate)
+            documents: value.documents.into_iter().map(|d| d.into()).collect(),
+            selected_date: value.selected_date.format(utilites::DateFormat::SerializeDate)
         }
     }
 }
@@ -121,12 +131,27 @@ pub struct UpdateDocumentRequest
     pub document: Document,
 }
 
-impl Into<shared::UpdateDocumentRequest> for UpdateDocumentRequest
+impl TryFrom<UpdateDocumentRequest> for shared::UpdateDocumentRequest
 {
-    fn into(self) -> shared::UpdateDocumentRequest 
+    type Error = anyhow::Error;
+    fn try_from(value: UpdateDocumentRequest) -> Result<Self, Self::Error> 
     {
-        shared::UpdateDocumentRequest { document: self.document.into() }
+        Ok(shared::UpdateDocumentRequest { document: value.document.try_into()? })
     }
+}
+
+/// Документ сохранен на сервере, `document` - его состояние в БД
+#[derive(Serialize, RustSignal)]
+pub struct DocumentUpdated
+{
+    pub document: Document,
+}
+
+/// Документ не удалось сохранить (текст ошибки приходит отдельным `ErrorSignal`)
+#[derive(Serialize, RustSignal)]
+pub struct DocumentUpdateFailed
+{
+    pub doc_id: String,
 }
 
 #[derive(Serialize, Deserialize, SignalPiece)]
@@ -139,7 +164,42 @@ pub struct Document
     pub complex_name: String,
     pub checked_time: Option<String>,
     pub unloaded: bool,
-    pub pages_count: i32
+    pub pages_count: i32,
+    pub status: DocumentStatus,
+    pub error: Option<String>,
+    pub attempts: i32,
+}
+
+#[derive(Serialize, Deserialize, SignalPiece)]
+pub enum DocumentStatus
+{
+    Done,
+    Failed,
+    Skipped,
+}
+impl From<shared::DocumentStatus> for DocumentStatus
+{
+    fn from(value: shared::DocumentStatus) -> Self 
+    {
+        match value
+        {
+            shared::DocumentStatus::Done => Self::Done,
+            shared::DocumentStatus::Failed => Self::Failed,
+            shared::DocumentStatus::Skipped => Self::Skipped,
+        }
+    }
+}
+impl From<DocumentStatus> for shared::DocumentStatus
+{
+    fn from(value: DocumentStatus) -> Self 
+    {
+        match value
+        {
+            DocumentStatus::Done => Self::Done,
+            DocumentStatus::Failed => Self::Failed,
+            DocumentStatus::Skipped => Self::Skipped,
+        }
+    }
 }
 
 impl Into<Document> for shared::Document
@@ -155,26 +215,41 @@ impl Into<Document> for shared::Document
             complex_name: self.complex_name,
             checked_time: self.checked_time.map(|t| t.format(utilites::DateFormat::Serialize)),
             unloaded: self.unloaded,
-            pages_count: self.pages_count
+            pages_count: self.pages_count,
+            status: self.status.into(),
+            error: self.error,
+            attempts: self.attempts,
         }
     }
 }
-impl Into<shared::Document> for Document
+impl TryFrom<Document> for shared::Document
 {
-    fn into(self) -> shared::Document 
+    type Error = anyhow::Error;
+    fn try_from(value: Document) -> Result<Self, Self::Error> 
     {
-        shared::Document 
+        Ok(shared::Document 
         { 
-            eo_number: self.eo_number,
-            publication_date: self.publication_date.parse().unwrap_or(Date::now()),
-            doc_id: self.doc_id,
-            summarization_text: self.summarization_text,
-            complex_name: self.complex_name,
-            checked_time: self.checked_time.map(|t| t.parse().unwrap_or(Date::now())),
-            unloaded: self.unloaded,
-            pages_count: self.pages_count
-        }
+            eo_number: value.eo_number,
+            publication_date: parse_date(&value.publication_date)?,
+            doc_id: value.doc_id,
+            summarization_text: value.summarization_text,
+            complex_name: value.complex_name,
+            checked_time: value.checked_time.as_deref().map(parse_date).transpose()?,
+            unloaded: value.unloaded,
+            pages_count: value.pages_count,
+            status: value.status.into(),
+            error: value.error,
+            attempts: value.attempts,
+        })
     }
+}
+
+/// Изменилось состояние дня в календаре (сервер обработал документ за эту дату)
+#[derive(Serialize, RustSignal)]
+pub struct CalendarDateUpdated
+{
+    pub date: String,
+    pub state: DateState,
 }
 
 #[derive(Serialize, RustSignal)]
@@ -194,7 +269,10 @@ pub struct ServicePagesProgress
 #[derive(Serialize, RustSignal)]
 pub struct ServiceHealth
 {
+    /// сервер суммаризации доступен
     pub alive: bool,
+    /// llama доступна
+    pub llama_alive: bool,
     pub busy: bool
 }
 

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use reqwest::{Response, header::CONTENT_TYPE};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
@@ -21,6 +21,8 @@ pub struct ServerErrorResponse
 pub struct ApiClient
 {
     client: ClientWithMiddleware,
+    /// отдельный клиент для SSE: без общего таймаута запроса (поток бесконечный) и без повторов (переподключение в `events_handler`)
+    sse_client: reqwest::Client,
     url: String,
     health_notifier: watch::Sender<Instant>,
 }
@@ -32,14 +34,29 @@ impl ApiClient
         let _ = conf;
         let (health_notifier, health_receiver) = watch::channel(Instant::now());
         Self::health_handler(health_receiver);
-        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(8);
-        let client: ClientWithMiddleware = ClientBuilder::new(reqwest::Client::new())
+        // короткие повторы: при недоступном сервере пользователь должен быстро увидеть ошибку, а не ждать минутами
+        let retry_policy = ExponentialBackoff::builder()
+            .retry_bounds(Duration::from_millis(500), Duration::from_secs(5))
+            .build_with_max_retries(3);
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
+        let client: ClientWithMiddleware = ClientBuilder::new(http_client)
             .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-                .build();
+            .build();
+        // сервер шлет keep-alive каждые 15 сек, если за минуту ничего не пришло - соединение мертвое
+        let sse_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
         Self
         {
             url: ["http://", &conf.service_addresse, ":", conf.service_port.to_string().as_str(), "/api/v1/"].concat(),
-            client: client,
+            client,
+            sse_client,
             health_notifier
         }
     }
@@ -57,7 +74,7 @@ impl ApiClient
                 if elapsed >= Duration::from_secs(10) 
                 {
                     // Таймаут превышен! Отправляем false в Dart
-                    ServiceHealth { alive: false, busy: false }.send_signal_to_dart();
+                    ServiceHealth { alive: false, llama_alive: false, busy: false }.send_signal_to_dart();
                     
                     // Чтобы не спамить в Dart каждые миллисекунды после таймаута, 
                     // ждем фиксированные 10 секунд до следующей проверки (или пока не придет новый пинг)
@@ -81,7 +98,8 @@ impl ApiClient
             }
         });
     }
-    pub async fn get_page(&self, req: &PageRequest) -> Result<shared::PageResponse>
+    /// Возвращает PNG страницы
+    pub async fn get_page(&self, req: &PageRequest) -> Result<Vec<u8>>
     {
         let url = [&self.url, "pages"].concat();
         let body = serde_json::to_string(req)?;
@@ -90,7 +108,14 @@ impl ApiClient
         .header(CONTENT_TYPE, "application/json")
         .send()
         .await?;
-        Self::check_response(response).await
+        if response.status().is_success()
+        {
+            Ok(response.bytes().await?.to_vec())
+        }
+        else
+        {
+            Err(Self::error_from_response(response).await)
+        }
     }
 
     pub async fn get_calendar(&self, req: &CalendarRequest) -> Result<shared::CalendarResponse>
@@ -105,7 +130,7 @@ impl ApiClient
         Self::check_response(response).await
     }
 
-    pub async fn update_document(&self, req: &shared::UpdateDocumentRequest) -> Result<shared::CalendarResponse>
+    pub async fn update_document(&self, req: &shared::UpdateDocumentRequest) -> Result<shared::UpdateDocumentResponse>
     {
         let url = [&self.url, "documents/update"].concat();
         let body = serde_json::to_string(req)?;
@@ -126,8 +151,20 @@ impl ApiClient
         }
         else
         {
-            let error_response: ServerErrorResponse = response.json().await?;
-            Err(anyhow::anyhow!("{}", error_response.err))
+            Err(Self::error_from_response(response).await)
+        }
+    }
+
+    /// Ошибка сервера в формате `ServerErrorResponse`, или текст ответа если он не в этом формате
+    /// (например отказ axum при разборе запроса)
+    async fn error_from_response(response: Response) -> anyhow::Error
+    {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        match serde_json::from_str::<ServerErrorResponse>(&text)
+        {
+            Ok(error_response) => anyhow::anyhow!("{}", error_response.err),
+            Err(_) => anyhow::anyhow!("Сервер вернул {}: {}", status, text),
         }
     }
     pub async fn get_documents_by_publication_date(&self, req: &DocumentPublicationDateRequest) -> Result<DocumentPublicationDateResponse>
@@ -149,7 +186,7 @@ impl ApiClient
         let retry_interval = Duration::from_secs(5); 
         loop 
         {
-            let response_result = self.client
+            let response_result = self.sse_client
             .get(&url)
             .header("Accept", "text/event-stream")
             .header("Cache-Control", "no-cache")
@@ -289,22 +326,22 @@ impl ApiClient
                     progress
                 }.send_signal_to_dart();
             },
-            SseMessage::Health { busy} =>
+            SseMessage::Health { llama_alive, busy } =>
             {
                 let _ = self.health_notifier.send(Instant::now());
                 ServiceHealth
                 {
                     alive: true,
+                    llama_alive,
                     busy
                 }.send_signal_to_dart();
             },
             SseMessage::CalendarUpdate { date, state } =>
             {
-                let mut hm = HashMap::with_capacity(1);
-                hm.insert(date, state.into());
-                crate::signals::CalendarResponse
+                crate::signals::CalendarDateUpdated
                 {
-                    dates: hm
+                    date,
+                    state: state.into()
                 }.send_signal_to_dart();
             }
         }

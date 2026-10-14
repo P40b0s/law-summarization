@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -74,29 +74,34 @@ impl ServicesActor
   }
 }
 
+/// Отправляет ошибку в Dart
+fn send_error(e: anyhow::Error)
+{
+  error!("{:?}", e);
+  let signal: ErrorSignal = e.into();
+  signal.send_signal_to_dart();
+}
+
+// Запросы выполняются в отдельных задачах: медленный или повторяемый запрос (например страница)
+// не должен блокировать остальные (календарь, список документов, сохранение)
+
 #[async_trait]
 impl Notifiable<PageRequest> for ServicesActor 
 {
   async fn notify(&mut self, msg: PageRequest, _: &Context<Self>) 
   {
     debug_print!("request page № {} for  {}", msg.page_number, msg.id);
-    let req = msg.into();
-    let page = self.client.get_page(&req).await;
-    if let Err(e) = page
+    let client = Arc::clone(&self.client);
+    spawn(async move
     {
-        error!("{:?}", e);
-        let signal: ErrorSignal = e.into();
-        signal.send_signal_to_dart();
-    }
-    else 
-    {
-        let page = page.unwrap();
-        let flutter = PageResponse
-        {
-            page_number: page.page_number
-        };
-        flutter.send_signal_to_dart(page.page);   
-    }
+      let doc_id = msg.id.clone();
+      let page_number = msg.page_number;
+      match client.get_page(&msg.into()).await
+      {
+        Ok(page) => PageResponse { doc_id, page_number }.send_signal_to_dart(page),
+        Err(e) => send_error(e),
+      }
+    });
   }
 }
 
@@ -106,19 +111,16 @@ impl Notifiable<CalendarRequest> for ServicesActor
   async fn notify(&mut self, msg: CalendarRequest, _: &Context<Self>) 
   {
     debug_print!("request calendar from date {}", msg.from);
-    let req = msg.into();
-    let calendar = self.client.get_calendar(&req).await;
-    if let Err(e) = calendar
+    let client = Arc::clone(&self.client);
+    spawn(async move
     {
-      error!("{:?}", e);
-      let signal: ErrorSignal = e.into();
-      signal.send_signal_to_dart();
-    }
-    else 
-    {
-      let calendar: CalendarResponse = calendar.unwrap().into();
-      calendar.send_signal_to_dart();   
-    }
+      let result = async { client.get_calendar(&msg.try_into()?).await }.await;
+      match result
+      {
+        Ok(calendar) => CalendarResponse::from(calendar).send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
   }
 }
 
@@ -128,22 +130,18 @@ impl Notifiable<DocumentPublicationDateRequest> for ServicesActor
   async fn notify(&mut self, msg: DocumentPublicationDateRequest, _: &Context<Self>) 
   {
     debug_print!("request documents for publication date {}", msg.publication_date);
-    let req = msg.into();
-    let documents = self.client.get_documents_by_publication_date(&req).await;
-    if let Err(e) = documents
+    let client = Arc::clone(&self.client);
+    spawn(async move
     {
-      error!("{:?}", e);
-      let signal: ErrorSignal = e.into();
-      signal.send_signal_to_dart();
-    }
-    else 
-    {
-      let documents: DocumentPublicationDateResponse = documents.unwrap().into();
-      documents.send_signal_to_dart();   
-    }
+      let result = async { client.get_documents_by_publication_date(&msg.try_into()?).await }.await;
+      match result
+      {
+        Ok(documents) => DocumentPublicationDateResponse::from(documents).send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
   }
 }
-
 
 #[async_trait]
 impl Notifiable<UpdateDocumentRequest> for ServicesActor 
@@ -151,18 +149,24 @@ impl Notifiable<UpdateDocumentRequest> for ServicesActor
   async fn notify(&mut self, msg: UpdateDocumentRequest, _: &Context<Self>) 
   {
     debug_print!("request update document {}", msg.document.doc_id);
-    let req = msg.into();
-    let documents = self.client.update_document(&req).await;
-    if let Err(e) = documents
+    let client = Arc::clone(&self.client);
+    spawn(async move
     {
-      error!("{:?}", e);
-      let signal: ErrorSignal = e.into();
-      signal.send_signal_to_dart();
-    }
-    else 
-    {
-      let calendar: CalendarResponse = documents.unwrap().into();
-      calendar.send_signal_to_dart();  
-    }
+      let doc_id = msg.document.doc_id.clone();
+      let result = async { client.update_document(&msg.try_into()?).await }.await;
+      match result
+      {
+        Ok(response) =>
+        {
+          DocumentUpdated { document: response.document.into() }.send_signal_to_dart();
+          CalendarResponse::from(response.calendar).send_signal_to_dart();
+        }
+        Err(e) =>
+        {
+          DocumentUpdateFailed { doc_id }.send_signal_to_dart();
+          send_error(e);
+        }
+      }
+    });
   }
 }

@@ -50,9 +50,10 @@ class TaskProgressService
 
   void checkClean()
   {
-    if((pagesProvider.count == pagesProvider.progress && pagesProvider.count != 0)
-    && (docsProvider.count == docsProvider.progress && docsProvider.count != 0)
-    )
+    //прогресс документов приходит после обработки каждого документа, поэтому когда он завершен - вся пачка обработана
+    //прогресс страниц не учитываем, у пропущенных или упавших документов он не доходит до конца
+    //0/0 приходит если обработка отложена до первого документа (например llama недоступна)
+    if(docsProvider.inProgress && docsProvider.count == docsProvider.progress)
     {
       Future.delayed(Duration(seconds: 5), () =>
       {

@@ -22,8 +22,10 @@ class ImageViewerService
     _dateSelectedEventSub = _eventBus.calendarEvents.selectDateEvent.listen(_onDateSelectedEvent);
   }
   
-  void _onResponse(RustSignalPack<PageResponse> signal) 
+  void _onResponse(RustSignalPack<PageResponse> signal)
   {
+    //страница от ранее выбранного документа, пришла после переключения
+    if (signal.message.docId != provider.docId) return;
     int pageNum = signal.message.pageNumber;
     provider.changePage(pageNum, signal.binary);
   }

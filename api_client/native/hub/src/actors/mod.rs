@@ -6,7 +6,8 @@ use std::sync::Arc;
 use messages::prelude::Context;
 use tokio::spawn;
 
-use crate::configuration::Configuration;
+use rinf::RustSignal;
+use crate::{configuration::Configuration, signals::{ErrorSeverity, ErrorSignal}};
 
 // Uncomment below to target the web.
 // use tokio_with_wasm::alias as tokio;
@@ -21,8 +22,16 @@ pub async fn create_actors()
     // handling messages from other actors or external sources,
     // such as websockets or timers.
     // Create actor contexts.
-    //TODO REMOVE UNWRAP!
-    let cfg = Arc::new(Configuration::new().unwrap());
+    let cfg = match Configuration::new()
+    {
+        Ok(cfg) => Arc::new(cfg),
+        Err(e) =>
+        {
+            tracing::error!("Ошибка загрузки конфигурации: {}", e);
+            ErrorSignal { error: format!("Ошибка загрузки конфигурации: {}", e), severity: ErrorSeverity::Error }.send_signal_to_dart();
+            return;
+        }
+    };
     let service_context = Context::new();
     let service_addr = service_context.address();
     let service_actor = services::ServicesActor::new(service_addr, cfg.clone());
