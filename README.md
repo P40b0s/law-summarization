@@ -53,6 +53,14 @@ cargo run --release        # собирает и запускает крейт a
 APP_SERVER_PORT=8082 APP_CORE_CONFIGURATION__CHECK_PERIOD_MIN=10 cargo run --release
 ```
 
+## Релизы
+
+Workflow [`Release`](.github/workflows/release.yml) собирает релиз `v<версия>`, версия берётся из `version` в корневом `Cargo.toml`. После пуша в `master` с новой версией сборка запускается сама, если такого релиза ещё нет. Ручной запуск во вкладке Actions пересобирает текущую версию и заменяет архивы в её релизе.
+
+В релиз попадают:
+- `law-summarization-server-<версия>-linux-x86_64.tar.gz` — сервер: статический бинарник (musl, не зависит от версии glibc, запускается на РОСЕ и любом другом x86_64 Linux), `config.toml` и systemd-юнит [`law-summarization.service`](deploy/law-summarization.service), в комментариях к которому описана установка;
+- `law-summarization-client-windows-<версия>.zip` — клиент под Windows, `config.toml` с адресом сервера лежит рядом с exe.
+
 ## Конфигурация
 
 Пример с комментариями — [`config.toml`](config.toml).
@@ -95,7 +103,7 @@ rinf gen                    # генерирует Dart-классы сигна�
 flutter run -d linux        # или: flutter build linux
 ```
 
-Сборку под Windows с Linux сделать нельзя (Flutter собирает десктоп только на целевой ОС), её делает GitHub Actions — workflow [`Windows client`](.github/workflows/windows-client.yml). Версия берётся из `version` в корневом `Cargo.toml`: после пуша в `master` с новой версией автоматически собирается клиент и создаётся релиз `v<версия>` с архивом (`config.toml` лежит рядом с exe). Ручной запуск во вкладке Actions пересобирает текущую версию и обновляет архив в её релизе.
+Сборку под Windows с Linux сделать нельзя (Flutter собирает десктоп только на целевой ОС), её делает GitHub Actions — см. [Релизы](#релизы).
 
 Клиент подключается к `127.0.0.1:8081`. Адрес меняется в `config.toml` в рабочей директории клиента (`service_addresse`, `service_port`) или через переменные `APP_SERVICE_ADDRESSE` и `APP_SERVICE_PORT`.
 
