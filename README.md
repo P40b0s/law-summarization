@@ -95,6 +95,8 @@ rinf gen                    # генерирует Dart-классы сигна�
 flutter run -d linux        # или: flutter build linux
 ```
 
+Сборку под Windows с Linux сделать нельзя (Flutter собирает десктоп только на целевой ОС), её делает GitHub Actions — workflow [`Windows client`](.github/workflows/windows-client.yml). Версия берётся из `version` в корневом `Cargo.toml`: после пуша в `master` с новой версией автоматически собирается клиент и создаётся релиз `v<версия>` с архивом (`config.toml` лежит рядом с exe). Ручной запуск во вкладке Actions пересобирает текущую версию и обновляет архив в её релизе.
+
 Клиент подключается к `127.0.0.1:8081`. Адрес меняется в `config.toml` в рабочей директории клиента (`service_addresse`, `service_port`) или через переменные `APP_SERVICE_ADDRESSE` и `APP_SERVICE_PORT`.
 
 Что есть в клиенте:

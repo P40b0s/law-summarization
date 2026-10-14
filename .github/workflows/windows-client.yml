@@ -1,0 +1,129 @@
+# Сборка Flutter-клиента под Windows и публикация в релиз v<версия>.
+# Версия берется из [package] version корневого Cargo.toml.
+# - пуш в master с изменением Cargo.toml: если релиза v<версия> еще нет - сборка и создание релиза
+# - ручной запуск (Actions -> Windows client -> Run workflow): сборка и обновление архива в релизе текущей версии
+name: Windows client
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [Cargo.toml]
+
+permissions:
+  contents: write  # создание тега и релиза
+
+env:
+  FLUTTER_VERSION: "3.47.7"
+  RINF_CLI_VERSION: "8.11.0"
+
+jobs:
+  # дешевая проверка на Linux, чтобы не запускать Windows-раннер когда версия не менялась
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "law-summarization") | .version')
+          if [ -z "$version" ]; then echo "не удалось прочитать версию из Cargo.toml"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Версия: $version"
+
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$VERSION" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "Релиз v$VERSION уже есть, сборка не нужна"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        working-directory: api_client
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # кэш сборки хаба (workspace api_client, target в api_client/target)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "api_client -> target"
+
+      # rinf CLI собирается из исходников несколько минут, поэтому кэшируем бинарник
+      - name: Cache rinf CLI
+        id: rinf-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rinf.exe
+          key: rinf-cli-${{ env.RINF_CLI_VERSION }}-windows
+
+      - name: Install rinf CLI
+        if: steps.rinf-cache.outputs.cache-hit != 'true'
+        run: cargo install rinf_cli --version ${{ env.RINF_CLI_VERSION }} --locked
+
+      - name: Flutter dependencies
+        run: flutter pub get
+
+      # Dart-классы сигналов генерируются из Rust и не хранятся в git
+      - name: Generate rinf bindings
+        run: rinf gen
+
+      # версия из Cargo.toml попадает в свойства exe
+      - name: Build
+        run: flutter build windows --release --build-name ${{ env.VERSION }} --build-number ${{ github.run_number }}
+
+      # конфиг рядом с exe: клиент читает config.toml из рабочей директории
+      - name: Add client config
+        shell: pwsh
+        run: |
+          @"
+          # адрес сервера суммаризации
+          service_addresse = "127.0.0.1"
+          service_port = 8081
+          "@ | Set-Content -Encoding utf8 build/windows/x64/runner/Release/config.toml
+
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath law-summarization-client-windows-${{ env.VERSION }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: law-summarization-client-windows-${{ env.VERSION }}
+          path: api_client/law-summarization-client-windows-${{ env.VERSION }}.zip
+          retention-days: 30
+
+      # создает тег v<версия> на текущем коммите и релиз, при повторном запуске заменяет архив
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          files: api_client/law-summarization-client-windows-${{ env.VERSION }}.zip
+          overwrite_files: true
