@@ -1,10 +1,8 @@
-use std::fmt::Display;
 
-use axum::{http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}};
+use axum::{http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::error;
-use utilites::Date;
 
 #[derive(Error, Debug)]
 pub enum AppError 
@@ -17,8 +15,6 @@ pub enum AppError
     UtilitesError(#[from] utilites::error::Error),
     #[error("Ошибка, путь не найден")]
     PathNotFound,
-    #[error("Внутренняя ошибка: {0}")]
-    InternalError(String),
     #[error("Некорректный запрос: {0}")]
     BadRequest(String),
     #[error(transparent)]
@@ -43,11 +39,11 @@ impl IntoResponse for AppError
         {
             AppError::DeserializeError(_) | AppError::UtilitesError(_) | AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::PathNotFound => StatusCode::NOT_FOUND,
-            AppError::IoError(_) | AppError::InternalError(_) | AppError::AnyhowError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::IoError(_) | AppError::AnyhowError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = self.to_string();
         error!("{} {:?}", status, &body);
-        ServerErrorResponse::new(status, body).into_response()
+        ServerErrorResponse::response(status, body).into_response()
     }
 }
 
@@ -58,7 +54,7 @@ pub struct ServerErrorResponse
 }
 impl ServerErrorResponse
 {
-    pub fn new(status_code: StatusCode, error: String) -> impl IntoResponse
+    pub fn response(status_code: StatusCode, error: String) -> impl IntoResponse
     {
         (status_code, axum::Json(Self {err: error}))
     }

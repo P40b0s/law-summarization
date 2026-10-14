@@ -18,6 +18,7 @@ pub fn router(app_state: Arc<AppState>) -> Router
                 .make_span_with(DefaultMakeSpan::default().include_headers(true)),
         )
         .merge(app_router)
+        .fallback(handler_404)
         //.merge(static_router)
 }
 
@@ -28,10 +29,6 @@ async fn handler_404() -> impl IntoResponse
 }
 
 
-pub fn combine_path(path: &'static str) -> String
-{
-    ["api/v1/", path].concat()
-}
 pub fn with_api_version(version: ApiVersion, path: &'static str) -> String
 {
     [version.as_ref(), path].concat()
@@ -39,8 +36,7 @@ pub fn with_api_version(version: ApiVersion, path: &'static str) -> String
 /// /api_v{version number}
 pub enum ApiVersion 
 {
-    V1,
-    V2
+    V1
 }
 impl AsRef<str> for ApiVersion
 {
@@ -49,7 +45,6 @@ impl AsRef<str> for ApiVersion
         match self 
         {
             ApiVersion::V1 => "/api/v1",
-            ApiVersion::V2 => "/api/v2"    
         }
     }
 }

@@ -10,14 +10,14 @@ pub struct PageRequest
     pub id: String,
     pub page_number: i32
 }
-impl Into<shared::PageRequest> for PageRequest
+impl From<PageRequest> for shared::PageRequest
 {
-    fn into(self) -> shared::PageRequest 
+    fn from(val: PageRequest) -> Self 
     {
         shared::PageRequest 
         { 
-            id: self.id,
-            page_number: self.page_number
+            id: val.id,
+            page_number: val.page_number
         }
     }
 }
@@ -77,15 +77,15 @@ pub struct DateState
     pub unloaded: i32,
     pub count: i32
 }
-impl Into<DateState> for shared::DateState
+impl From<shared::DateState> for DateState
 {
-    fn into(self) -> DateState 
+    fn from(val: shared::DateState) -> Self 
     {
         DateState 
         { 
-            checked: self.checked,
-            unloaded: self.unloaded,
-            count: self.count 
+            checked: val.checked,
+            unloaded: val.unloaded,
+            count: val.count 
         }
     }
 }
@@ -202,23 +202,23 @@ impl From<DocumentStatus> for shared::DocumentStatus
     }
 }
 
-impl Into<Document> for shared::Document
+impl From<shared::Document> for Document
 {
-    fn into(self) -> Document 
+    fn from(val: shared::Document) -> Self 
     {
         Document 
         { 
-            eo_number: self.eo_number,
-            publication_date: self.publication_date.format(utilites::DateFormat::SerializeDate),
-            doc_id: self.doc_id,
-            summarization_text: self.summarization_text,
-            complex_name: self.complex_name,
-            checked_time: self.checked_time.map(|t| t.format(utilites::DateFormat::Serialize)),
-            unloaded: self.unloaded,
-            pages_count: self.pages_count,
-            status: self.status.into(),
-            error: self.error,
-            attempts: self.attempts,
+            eo_number: val.eo_number,
+            publication_date: val.publication_date.format(utilites::DateFormat::SerializeDate),
+            doc_id: val.doc_id,
+            summarization_text: val.summarization_text,
+            complex_name: val.complex_name,
+            checked_time: val.checked_time.map(|t| t.format(utilites::DateFormat::Serialize)),
+            unloaded: val.unloaded,
+            pages_count: val.pages_count,
+            status: val.status.into(),
+            error: val.error,
+            attempts: val.attempts,
         }
     }
 }

@@ -1,7 +1,6 @@
-use summarization_core::{DbCommand, PublicationService, SummarizationService};
+use summarization_core::SummarizationService;
 use std::sync::Arc;
 
-use publication_client::ReqwestPublicationApiClient;
 
 use crate::{configuration::Configuration};
 

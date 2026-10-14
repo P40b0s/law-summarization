@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:flutter/material.dart';
 

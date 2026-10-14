@@ -53,7 +53,7 @@ impl FromRow<'_, SqliteRow> for DocumentsDbo
         let publication_date = Date::parse(&publication_date)
             .ok_or_else(|| sqlx::Error::Decode(format!("Failed to parse publication date `{}`", publication_date).into()))?;
         let checked_time: Option<String> = row.try_get("checked_time")?;
-        let checked_time = checked_time.and_then(|ct| Date::parse(ct));
+        let checked_time = checked_time.and_then(Date::parse);
         let unloaded: bool = row.try_get("unloaded")?;
         let pages_count: i32 = row.try_get("pages_count")?;
         let status: String = row.try_get("status")?;
@@ -225,29 +225,6 @@ impl DocumentsTable
         Ok(results)
     }
 
-    /// Обновить документ
-    pub async fn update(&self, doc: &DocumentsDbo) -> Result<()>
-    {
-        let rows_affected = sqlx::query(
-            "UPDATE documents SET doc_id = ?, summarization_text = ?, complex_name = ?, checked_time = ?, unloaded = ?, publication_date = ? WHERE eo_number = ?"
-        )
-        .bind(&doc.doc_id)
-        .bind(&doc.summarization_text)
-        .bind(&doc.complex_name)
-        .bind(doc.checked_time.as_ref().map(|d| d.to_string()))
-        .bind(doc.unloaded)
-        .bind(doc.publication_date.format(utilites::DateFormat::SerializeDate))
-        .bind(&doc.eo_number)
-        .execute(&*self.connection)
-        .await
-        .context("Failed to update document")?
-        .rows_affected();
-
-        if rows_affected == 0 {
-            warn!("No document found with eo_number: {}", doc.eo_number);
-        }
-        Ok(())
-    }
     pub async fn partialy_update(&self, doc_id: &str, summarization_text: Option<&String>, checked_time: Option<&Date>, unloaded: bool) -> Result<()>
     {
         let rows_affected = sqlx::query(
@@ -306,20 +283,6 @@ impl DocumentsTable
             .execute(&*self.connection)
             .await
             .context("Failed to set unloaded flag")?
-            .rows_affected();
-        if rows_affected == 0 {
-            warn!("No document found with eo_number: {}", eo_number);
-        }
-        Ok(())
-    }
-
-    pub async fn set_summary(&self, eo_number: &str, summary: String) -> Result<()> {
-        let rows_affected = sqlx::query("UPDATE documents SET summarization_text = ? WHERE eo_number = ?")
-            .bind(summary)
-            .bind(eo_number)
-            .execute(&*self.connection)
-            .await
-            .context("Failed to set summary")?
             .rows_affected();
         if rows_affected == 0 {
             warn!("No document found with eo_number: {}", eo_number);

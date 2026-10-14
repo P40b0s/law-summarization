@@ -2,14 +2,9 @@ mod layers;
 mod router;
 mod static_router;
 mod app_router;
-use std::collections::HashMap;
 
 use app_router::app_router;
-pub use layers::cors_layer;
 pub use router::{ApiVersion, with_api_version, router};
-use serde::{Deserialize, Serialize};
-use summarization_core::Document;
-use utilites::Date;
 
 //use static_router::static_router;
 

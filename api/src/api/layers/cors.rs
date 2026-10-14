@@ -15,5 +15,5 @@ pub fn cors_layer(state: Arc<AppState>) -> CorsLayer
             .allow_credentials(true);
         //"Access-Control-Allow-Headers", "Access-Control-Allow-Headers, Origin,Accept, X-Requested-With, Content-Type, Access-Control-Request-Method, Access-Control-Request-Headers"
             //.allow_headers(vec![AUTHORIZATION, ACCEPT]);
-    return cors_layer;
+    cors_layer
 }

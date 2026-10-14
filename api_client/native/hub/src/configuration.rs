@@ -21,11 +21,12 @@ fn service_port() -> u16
 }
 
 impl Configuration {
-    pub fn new() -> Result<Self, figment::Error> {
+    pub fn new() -> Result<Self, Box<figment::Error>> {
         Figment::new()
             .merge(Toml::file("config.toml"))
             .merge(Toml::file("/config/config.toml"))
             .merge(Env::prefixed("APP_"))
             .extract()
+            .map_err(Box::new)
     }
 }

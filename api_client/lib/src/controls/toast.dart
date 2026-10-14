@@ -35,7 +35,7 @@ _SeverityStyle _styleFor(
         icon: Icons.warning_amber_rounded,
         accent: dark ? Colors.orange.shade300 : Colors.orange.shade800,
         background: dark
-            ? Colors.orange.shade900.withOpacity(0.35)
+            ? Colors.orange.shade900.withValues(alpha: 0.35)
             : Colors.orange.shade50,
       );
     case ErrorSeverity.error:
@@ -43,7 +43,7 @@ _SeverityStyle _styleFor(
         icon: Icons.error_outline,
         accent: scheme.error,
         background: dark
-            ? scheme.errorContainer.withOpacity(0.45)
+            ? scheme.errorContainer.withValues(alpha: 0.45)
             : scheme.errorContainer,
       );
     case ErrorSeverity.success:
@@ -51,7 +51,7 @@ _SeverityStyle _styleFor(
         icon: Icons.check_circle_outline,
         accent: dark ? Colors.green.shade300 : Colors.green.shade700,
         background: dark
-            ? Colors.green.shade900.withOpacity(0.35)
+            ? Colors.green.shade900.withValues(alpha: 0.35)
             : Colors.green.shade50,
       );
   }
@@ -265,7 +265,7 @@ class _ToastCardState extends State<_ToastCard>
             border: Border(left: BorderSide(color: style.accent, width: 4)),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withOpacity(0.18),
+                color: Colors.black.withValues(alpha: 0.18),
                 blurRadius: 16,
                 offset: const Offset(0, 6),
               ),
@@ -304,7 +304,7 @@ class _ToastCardState extends State<_ToastCard>
                             style: TextStyle(
                               fontSize: 13.5,
                               height: 1.3,
-                              color: scheme.onSurface.withOpacity(0.85),
+                              color: scheme.onSurface.withValues(alpha: 0.85),
                             ),
                           ),
                           if (entry.actionLabel != null)
@@ -335,7 +335,7 @@ class _ToastCardState extends State<_ToastCard>
                     ),
                     IconButton(
                       icon: const Icon(Icons.close, size: 18),
-                      color: scheme.onSurface.withOpacity(0.4),
+                      color: scheme.onSurface.withValues(alpha: 0.4),
                       onPressed: _dismiss,
                       visualDensity: VisualDensity.compact,
                       padding: EdgeInsets.zero,
@@ -349,12 +349,12 @@ class _ToastCardState extends State<_ToastCard>
               ),
               AnimatedBuilder(
                 animation: _progress,
-                builder: (_, __) => LinearProgressIndicator(
+                builder: (_, _) => LinearProgressIndicator(
                   value: _progress.value,
                   minHeight: 2,
                   backgroundColor: Colors.transparent,
                   valueColor: AlwaysStoppedAnimation(
-                    style.accent.withOpacity(0.7),
+                    style.accent.withValues(alpha: 0.7),
                   ),
                 ),
               ),
@@ -407,7 +407,7 @@ class RecentErrorsPanel extends StatelessWidget {
                     width: 40,
                     height: 4,
                     decoration: BoxDecoration(
-                      color: scheme.onSurface.withOpacity(0.2),
+                      color: scheme.onSurface.withValues(alpha: 0.2),
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
@@ -459,7 +459,7 @@ class RecentErrorsPanel extends StatelessWidget {
                             controller: scrollController,
                             padding: const EdgeInsets.symmetric(vertical: 8),
                             itemCount: entries.length,
-                            separatorBuilder: (_, __) =>
+                            separatorBuilder: (_, _) =>
                                 const Divider(height: 1, indent: 64),
                             itemBuilder: (_, i) =>
                                 _ErrorTile(entry: entries[i]),
@@ -507,7 +507,7 @@ class _EmptyHistory extends StatelessWidget {
           Text(
             "Ошибки очищены",
             style:
-                TextStyle(color: scheme.onSurface.withOpacity(0.6)),
+                TextStyle(color: scheme.onSurface.withValues(alpha: 0.6)),
           ),
         ],
       ),
@@ -554,7 +554,7 @@ class _ErrorTile extends StatelessWidget {
         _formatTime(entry.timestamp),
         style: TextStyle(
           fontSize: 12,
-          color: scheme.onSurface.withOpacity(0.5),
+          color: scheme.onSurface.withValues(alpha: 0.5),
         ),
       ),
       onTap: () {

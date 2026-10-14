@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/providers/task_progress_provider.dart';
-import 'package:api_client/src/services.dart';
 import 'package:rinf/rinf.dart';
 
 class TaskProgressService 
@@ -10,9 +9,8 @@ class TaskProgressService
   final PagesProgressProvider pagesProvider = PagesProgressProvider();
   late final StreamSubscription _pagesSub;
   late final StreamSubscription _docsSub;
-  final EventBus _eventBus;
   
-  TaskProgressService({required this._eventBus}) 
+  TaskProgressService() 
   {
     _docsSub = ServiceDocumentsProgress.rustSignalStream.listen((pack) => _onDocumentProgressResponse(pack));
     _pagesSub = ServicePagesProgress.rustSignalStream.listen((pack) => _onPageProgressResponse(pack));

@@ -74,8 +74,7 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Re
                 // Логика получения документа из БД
                 info!("Get document: {}", eo_number);
                 let result = documents.get_by_id(&eo_number).await
-                    .inspect_err(|e| error!("Failed to send response for GetDocument: {}", e))
-                    .and_then(|r| Ok(r.map(|d| d.into())));
+                    .inspect_err(|e| error!("Failed to send response for GetDocument: {}", e)).map(|r| r.map(|d| d.into()));
                 respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetDocument: {:?}", e));
             }
             DbCommand::GetDocuments { publication_date, respond } =>
@@ -83,8 +82,7 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Re
                 // Логика получения документов из БД
                 info!("Get documents for date: {}", publication_date);
                 let result = documents.get_by_publication_date(&publication_date).await
-                    .inspect_err(|e| error!("Failed to send response for GetDocuments: {}", e))
-                    .and_then(|r| Ok(r.into_iter().map(|d| d.into()).collect()));
+                    .inspect_err(|e| error!("Failed to send response for GetDocuments: {}", e)).map(|r| r.into_iter().map(|d| d.into()).collect());
                 respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetDocuments: {:?}", e));
             }
             DbCommand::GetAllDocuments { respond } =>
@@ -92,15 +90,13 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Re
                 // Логика получения всех документов из БД
                 info!("Get all documents");
                 let result = documents.get_all().await
-                    .inspect_err(|e| error!("Failed to send response for GetAllDocuments: {}", e))
-                    .and_then(|r| Ok(r.into_iter().map(|d| d.into()).collect()));
+                    .inspect_err(|e| error!("Failed to send response for GetAllDocuments: {}", e)).map(|r| r.into_iter().map(|d| d.into()).collect());
                 respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetAllDocuments: {:?}", e));
             }
             DbCommand::GetUnloadedDocuments { respond } => {
                 info!("Get unloaded documents");
                 let result = documents.get_unloaded().await
-                    .inspect_err(|e| error!("Failed to send response for GetUnloadedDocuments: {}", e))
-                    .and_then(|r| Ok(r.into_iter().map(|d| d.into()).collect()));
+                    .inspect_err(|e| error!("Failed to send response for GetUnloadedDocuments: {}", e)).map(|r| r.into_iter().map(|d| d.into()).collect());
                 respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetUnloadedDocuments: {:?}", e));
             }
             DbCommand::SetDocumentUnloaded { eo_number, unloaded, respond } => {

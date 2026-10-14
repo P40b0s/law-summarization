@@ -1,6 +1,5 @@
 import 'package:api_client/src/events/calendar_events.dart';
 import 'package:api_client/src/events/documents_events.dart';
-import 'package:api_client/src/providers/error_provider.dart';
 import 'package:api_client/src/services/calendar_service.dart';
 import 'package:api_client/src/services/documents_service.dart';
 import 'package:api_client/src/services/error_service.dart';
@@ -33,8 +32,8 @@ class AppServices
     documentsService = DocumentsService(eventBus: eventBus, errorService: errorService);
     calendarService = CalendarService(eventBus: eventBus);
     imageViewerService = ImageViewerService(eventBus: eventBus, errorService: errorService);
-    healthService = HealthService(eventBus: eventBus);
-    taskProgressService = TaskProgressService(eventBus: eventBus);
+    healthService = HealthService();
+    taskProgressService = TaskProgressService();
   }
   static void init()
   {

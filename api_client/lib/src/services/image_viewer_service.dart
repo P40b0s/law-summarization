@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:api_client/src/bindings/signals/signals.dart';
-import 'package:api_client/src/events/calendar_events.dart';
 import 'package:api_client/src/events/documents_events.dart';
 import 'package:api_client/src/providers/image_provider.dart';
 import 'package:api_client/src/services.dart';

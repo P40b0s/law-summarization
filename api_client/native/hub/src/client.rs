@@ -28,7 +28,6 @@ pub struct ApiClient
 }
 impl ApiClient
 {
-    const URL: &str = "";
     pub fn new(conf: Arc<Configuration>) -> Self
     {
         let _ = conf;
@@ -244,7 +243,7 @@ impl ApiClient
     {
         let byte_stream = response.bytes_stream().map(|item| 
         {
-            item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            item.map_err(std::io::Error::other)
         });
         let async_reader = StreamReader::new(byte_stream);
         let mut lines_stream = FramedRead::new(async_reader, LinesCodec::new());

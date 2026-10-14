@@ -33,12 +33,13 @@ fn core_configuration() -> CoreConfiguration
 }
 
 impl Configuration {
-    pub fn new() -> Result<Self, figment::Error> {
+    pub fn new() -> Result<Self, Box<figment::Error>> {
         Figment::new()
             .merge(Toml::file("config.toml"))
             .merge(Toml::file("/config/config.toml"))
             // APP_SERVER_PORT=8082, APP_CORE_CONFIGURATION__CHECK_PERIOD_MIN=10
             .merge(Env::prefixed("APP_").split("__"))
             .extract()
+            .map_err(Box::new)
     }
 }

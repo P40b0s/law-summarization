@@ -1,4 +1,4 @@
-import 'dart:io' as AppExitResponse;
+import 'dart:io' as io;
 
 import 'package:api_client/src/controls/document_widget.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
@@ -25,7 +25,7 @@ Future<void> main() async
     {
       finalizeRust(); // Завершаем асинхронный рантайм Rust.
       debugPrint("Рантайм rust успешно выгружен");
-      return AppExitResponse.exit(0); 
+      return io.exit(0); 
     },
   );
   runApp(const MyApp());

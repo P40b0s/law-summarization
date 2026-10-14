@@ -68,7 +68,7 @@ mod tests
     use crate::configuration::CoreConfiguration;
     use crate::publication_service::PublicationService;
     use arc_swap::ArcSwap;
-use publication_client::{ReqwestPublicationApiClient, PublicationDocumentCard};
+use publication_client::ReqwestPublicationApiClient;
 use tracing::info;
     use std::sync::Arc;
 

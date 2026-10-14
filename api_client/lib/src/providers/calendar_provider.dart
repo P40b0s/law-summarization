@@ -10,7 +10,6 @@ class CalendarProvider extends ChangeNotifier
   final HashMap<String, int> _unloadedDates = HashMap();
   final HashMap<String, int> _countDates = HashMap();
   final DateTime _minDate = DateTime.now().subtract(const Duration(days: 35));
-  final int _requestDurationMin = 5;
   final formatter = DateFormat("yyyy-MM-dd");
   DateTime get minDate => _minDate;
   int? checked(DateTime date) =>  _checkedDates[formatter.format(date)];
@@ -19,7 +18,6 @@ class CalendarProvider extends ChangeNotifier
   bool? selected(DateTime date) =>  _selected[formatter.format(date)];
   bool get anyIsSelected => _selected.values.any((v) => v);
   String keyString(DateTime date) => '${formatter.format(date)}_${checked(date)}_${unloaded(date)}_${count(date)}';
-  int get requestDurationMin => _requestDurationMin;
   late DateTime? _selectedDate;
   DateTime? get selectedDate => _selectedDate;
   CalendarProvider();

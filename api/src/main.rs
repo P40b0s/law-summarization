@@ -2,14 +2,9 @@ mod logger;
 mod error;
 mod state;
 use arc_swap::ArcSwap;
-use axum::{extract::Path, http::StatusCode, response::IntoResponse, routing::{get, post}, Extension, Json, Router};
-use publication_client::{ExtendedPublicationDocumentCard, PublicationApiClient, ReqwestPublicationApiClient};
-use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqlitePoolOptions, FromRow, SqlitePool};
-use summarization_core::{DbCommand, PublicationService, SummarizationService};
+use summarization_core::SummarizationService;
 use std::{net::SocketAddr, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, error, info};
+use tracing::debug;
 mod api;
 use state::AppState;
 use api::router;
@@ -46,7 +41,7 @@ async fn main() -> anyhow::Result<()>
     tokio::spawn(async move  { health_service.start_health_check().await } );
     let app_state = AppState {
         configuration: config.load().clone(),
-        summarization_service: summarization_service,
+        summarization_service,
     };
 
 

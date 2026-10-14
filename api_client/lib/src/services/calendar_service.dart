@@ -12,7 +12,6 @@ class CalendarService
   final EventBus _eventBus;
   late final StreamSubscription _nextDateSelectEventSub;
   late final StreamSubscription _prevDateSelectEventSub;
-  bool _periodicTaskIsRunning = true;
   
   CalendarService({required this._eventBus}) 
   {
@@ -22,16 +21,6 @@ class CalendarService
     _nextDateSelectEventSub = _eventBus.calendarEvents.nextDateEvent.listen(_onNextDateEvent);
     _prevDateSelectEventSub = _eventBus.calendarEvents.previousDateEvent.listen(_onPrevDateEvent);
     CalendarRequest(from: provider.formatter.format(provider.minDate)).sendSignalToRust();
-    //_startPeriodicTask();
-  }
-
-  Future<void> _startPeriodicTask() async 
-  {
-    while (_periodicTaskIsRunning) 
-    {
-      CalendarRequest(from: provider.formatter.format(provider.minDate)).sendSignalToRust();
-      await Future.delayed(Duration(minutes: provider.requestDurationMin));
-    }
   }
 
   void _onNextDateEvent(_)
@@ -47,12 +36,6 @@ class CalendarService
     selectDate(prevDate);
   }
 
-  void _stopPeriodicTask() 
-  {
-    _periodicTaskIsRunning = false; // Safely breaks the loop on the next cycle
-  }
-  
-  
   void _onResponse(RustSignalPack<CalendarResponse> pack) 
   {
     provider.updateDates(pack.message.dates.entries);

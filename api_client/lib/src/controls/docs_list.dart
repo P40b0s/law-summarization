@@ -137,29 +137,10 @@ class _DocumentsListState extends State<DocumentsList>
       );
     }
   }
-  Widget _unloadedIcon(Document doc)
-  {
-    if(doc.unloaded)
-    {
-      return Tooltip(
-        message: 'Выгружено',
-        child: Icon(Icons.upload, color: Colors.green,),
-      );
-    }
-    else
-    {
-      return Tooltip(
-        message: 'Не выгружено',
-        child: Icon(Icons.upload_outlined, color: Colors.grey,),
-      );
-    }
-  }
-
   Widget _titleWidget(BuildContext context) 
   {
     final provider = context.appServices.documentsService.provider;
     final selectedDate = provider.selectedDate;
-    final unloaded = provider.title.unloaded;
     final overall = provider.title.count;
     final checked = provider.title.ready;
     if (selectedDate != null)

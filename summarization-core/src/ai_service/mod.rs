@@ -9,25 +9,6 @@ use crate::configuration::CoreConfiguration;
 
 
 
-/// Контент с текстом
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct TextContent {
-    pub r#type: String, // "text"
-    pub text: String,
-}
-
-/// Контент с изображением
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ImageUrlContent {
-    pub r#type: String, // "image_url"
-    pub image_url: ImageUrl,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ImageUrl {
-    pub url: String, // data:image/png;base64,...
-}
-
 /// Сообщение в API запросе
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Message {

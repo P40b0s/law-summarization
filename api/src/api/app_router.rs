@@ -1,9 +1,7 @@
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
-use axum::{Extension, Json, Router, body::Body, extract::{ConnectInfo, DefaultBodyLimit, Path, State}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
-use futures::{Stream, stream};
-use serde::Serialize;
-use shared::{CalendarRequest, CalendarResponse, DateState, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, SseMessage, SseMessageType, UpdateDocumentRequest};
-use tokio::{fs::create_dir_all, io::AsyncWriteExt};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc};
+use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
+use futures::Stream;
+use shared::{CalendarRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use tower_http::trace::{DefaultMakeSpan, TraceLayer};
 use utilites::Date;

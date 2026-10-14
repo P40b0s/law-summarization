@@ -1,5 +1,23 @@
 /target
+
 # рабочая база сервиса
 *.sq3
 *.sq3-shm
 *.sq3-wal
+
+# файлы, которые пишут сетевые тесты (cargo test -- --ignored)
+document_*_page_*.png
+document_*_page_*.md
+document_*_summarization.md
+
+# локальные настройки и логи
+.env
+*.log
+.claude/settings.local.json
+
+# редакторы и ОС
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

@@ -1,10 +1,10 @@
+#[cfg(test)]
 mod logger;
 mod database;
 mod recognition;
 mod publication_service;
 mod configuration;
 mod ai_service;
-mod scheduler;
 mod requisites;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -15,16 +15,13 @@ pub use database::{DbCommand, PageText, start_database_service};
 pub use shared::Document;
 pub use configuration::CoreConfiguration;
 use shared::{DateState, DocumentStatus, SseMessage};
-use tokio::{spawn, sync::oneshot};
+use tokio::sync::oneshot;
 use publication_client::{PublicationDocumentCard, ReqwestPublicationApiClient};
 pub use publication_service::PublicationService;
 pub use ai_service::{AiService, ChatCompletionRequest, Completion, MessageWithContent};
-pub use scheduler::Scheduler;
-use tokio::time::Instant;
 use tracing::{error, info, warn};
 use utilites::Date;
 
-use crate::scheduler::ShedulerNew;
 
 /// запас под текст инструкции в запросе на краткое содержание
 const SUMMARY_PROMPT_TOKENS: usize = 512;
@@ -137,7 +134,7 @@ impl SummarizationService
 
     pub async fn start_health_check(&self)
     {
-        let mut interval = tokio::time::interval(Duration::from_secs(10 as u64));
+        let mut interval = tokio::time::interval(Duration::from_secs(10_u64));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop 
         {
@@ -469,8 +466,7 @@ impl SummarizationService
         let (db_result_sender, db_result_receiver) = oneshot::channel();
         self.databse_service.send(DbCommand::GetCalendarState { date_from: card.publish_date_short.clone(), date_to: card.publish_date_short, respond: db_result_sender }).await?;
         if let Ok(mut r) = db_result_receiver.await?
-        {
-            if let Some(item) = r.pop()
+            && let Some(item) = r.pop()
             {
                 let _ = self.events_stream.send(SseMessage::CalendarUpdate 
                 { 
@@ -483,7 +479,6 @@ impl SummarizationService
                     } 
                 });
             }
-        }
         Ok(())
     }
     pub async fn get_calendar_state(&self, date_from: Date, date_to: Date) -> anyhow::Result<shared::CalendarResponse>
@@ -639,7 +634,7 @@ mod tests
     use crate::{ai_service::MessageWithContent, configuration::CoreConfiguration};
     use crate::publication_service::PublicationService;
     use arc_swap::ArcSwap;
-    use publication_client::{ReqwestPublicationApiClient, PublicationDocumentCard};
+    use publication_client::ReqwestPublicationApiClient;
     use tracing::info;
 use utilites::Date;
     use std::sync::Arc;

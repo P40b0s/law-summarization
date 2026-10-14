@@ -3,7 +3,6 @@ mod documents;
 mod commands;
 mod service;
 mod pages;
-use std::collections::HashMap;
 
 pub use commands::DbCommand;
 pub use pages::PageText;
