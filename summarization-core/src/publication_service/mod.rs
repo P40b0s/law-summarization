@@ -40,14 +40,21 @@ impl<T: PublicationApiClient> PublicationService<T>
     }
     pub async fn search_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
     {
-        let mut documents = Vec::new();
-        for ds in &self.configuration.document_signatories
+        let mut documents: Vec<PublicationDocumentCard> = Vec::new();
+        for signatory in &self.configuration.document_signatories
         {
-            let mut docs = self.client.search_documents(date, ds, None).await.unwrap_or_else(|e| {
-                tracing::error!("Failed to search documents for date {} and signatory {}: {}", date, ds, e);
+            let docs = self.client.search_documents(date, &signatory.id().to_owned(), None).await.unwrap_or_else(|e| {
+                tracing::error!("Failed to search documents for date {} and signatory {}: {}", date, signatory.id(), e);
                 vec![]
             });
-            documents.append(&mut docs);
+            for doc in docs
+            {
+                // фильтр по видам документов подписанта, один документ может найтись у нескольких подписантов
+                if signatory.accepts(&doc.document_type_id) && !documents.iter().any(|d| d.eo_number == doc.eo_number)
+                {
+                    documents.push(doc);
+                }
+            }
         }
         Ok(documents)
     }

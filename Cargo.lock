@@ -3302,6 +3302,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "figment",
  "futures",
  "image",
  "publication-client",
