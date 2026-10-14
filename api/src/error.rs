@@ -19,6 +19,8 @@ pub enum AppError
     PathNotFound,
     #[error("Внутренняя ошибка: {0}")]
     InternalError(String),
+    #[error("Некорректный запрос: {0}")]
+    BadRequest(String),
     #[error(transparent)]
     AnyhowError(#[from] anyhow::Error),
 }
@@ -37,22 +39,15 @@ impl IntoResponse for AppError
 {
     fn into_response(self) -> axum::response::Response 
     {
-        let message = self.to_string();
-        match self
+        let status = match &self
         {
-            AppError::IoError(e) =>
-            {
-                let body = e.to_string();
-                error!("{:?}", &body);
-                ServerErrorResponse::new(StatusCode::BAD_REQUEST, body).into_response()
-            },
-            _ => 
-            {
-                let body = self.to_string();
-                error!("{:?}", &body);
-                ServerErrorResponse::new(StatusCode::BAD_REQUEST, body).into_response()
-            }
-        }
+            AppError::DeserializeError(_) | AppError::UtilitesError(_) | AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::PathNotFound => StatusCode::NOT_FOUND,
+            AppError::IoError(_) | AppError::InternalError(_) | AppError::AnyhowError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let body = self.to_string();
+        error!("{} {:?}", status, &body);
+        ServerErrorResponse::new(status, body).into_response()
     }
 }
 
@@ -65,7 +60,6 @@ impl ServerErrorResponse
 {
     pub fn new(status_code: StatusCode, error: String) -> impl IntoResponse
     {
-        let e = Self {err: error};
-        (status_code, serde_json::to_string(&e).unwrap())
+        (status_code, axum::Json(Self {err: error}))
     }
 }

@@ -87,6 +87,7 @@ impl Scheduler
 }
 
 
+#[cfg(test)]
 mod tests
 {
     use super::*;

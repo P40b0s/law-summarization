@@ -8,12 +8,6 @@ pub struct PageRequest
     pub id: String,
     pub page_number: i32
 }
-#[derive(Serialize, Deserialize)]
-pub struct PageResponse
-{
-    pub page: Vec<u8>,
-    pub page_number: i32
-}
 
 #[derive(Deserialize, Serialize)]
 pub struct CalendarRequest
@@ -50,6 +44,13 @@ pub struct UpdateDocumentRequest
 {
     pub document: Document,
 }
+/// Сохраненный документ (в том виде, в каком он теперь лежит в БД) и состояние календаря на его дату
+#[derive(Serialize, Deserialize)]
+pub struct UpdateDocumentResponse
+{
+    pub document: Document,
+    pub calendar: CalendarResponse,
+}
 
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -63,6 +64,48 @@ pub struct Document
     pub checked_time: Option<utilites::Date>,
     pub unloaded: bool,
     pub pages_count: i32,
+    pub status: DocumentStatus,
+    /// текст последней ошибки обработки (для `Failed` и `Skipped`)
+    pub error: Option<String>,
+    /// сколько раз сервис пытался обработать документ
+    pub attempts: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentStatus
+{
+    /// краткое содержание готово
+    Done,
+    /// обработка завершилась ошибкой, будет повторена если не исчерпан лимит попыток
+    Failed,
+    /// документ не обрабатывался (например превышен лимит страниц)
+    Skipped,
+}
+impl DocumentStatus
+{
+    pub fn as_str(&self) -> &'static str
+    {
+        match self
+        {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+impl FromStr for DocumentStatus
+{
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> 
+    {
+        match s
+        {
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "skipped" => Ok(Self::Skipped),
+            _ => Err(format!("Неизвестный статус документа: {}", s))
+        }
+    }
 }
 
 
@@ -81,6 +124,8 @@ pub enum SseMessage
     },
     Health
     {
+        /// llama отвечает на запросы
+        llama_alive: bool,
         busy: bool
     },
     CalendarUpdate

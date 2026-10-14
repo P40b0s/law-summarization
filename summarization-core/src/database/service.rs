@@ -1,9 +1,12 @@
-use anyhow::anyhow;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use super::commands::DbCommand;
+use std::sync::Arc;
+
+use super::connection::new_connection;
 use super::documents::{DocumentsTable, DocumentsDbo};
+use super::pages::PagesTable;
 
 pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>)
 {
@@ -11,11 +14,12 @@ pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>)
     {
         match database_service(receiver).await
         {
-            Ok(_) => (),
+            Ok(_) => info!("Database service stopped"),
             Err(e) => 
             {
+                // без базы сервис бесполезен, завершаем процесс, а не оставляем его полуживым
                 error!("Database service crashed: {}", e);
-                panic!("Database service crashed: {}", e);
+                std::process::exit(1);
             }
         }
     });
@@ -23,28 +27,32 @@ pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>)
 
 async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Result<()>
 {
-    let documents = DocumentsTable::new_default("law_summaries").await?;
+    let pool = Arc::new(new_connection("law_summaries").await?);
+    let documents = DocumentsTable::new(Arc::clone(&pool)).await?;
+    let pages = PagesTable::new(pool).await?;
     while let Some(command) = receiver.recv().await 
     {
         match command 
         {
-            DbCommand::InsertDocument { doc_id, eo_number, pages_count, publication_date, complex_name, summary, respond } => 
+            DbCommand::SaveDocument { doc_id, eo_number, pages_count, publication_date, complex_name, summary, status, error, attempts, respond } => 
             {
-                // Логика сохранения документа в БД
-                info!("Saving document for EO number: {}", eo_number);
+                info!("Saving document {} with status {}", eo_number, status.as_str());
                 let doc = DocumentsDbo {
                     doc_id,
-                    eo_number: eo_number,
-                    summarization_text: summary.clone(),
+                    eo_number,
+                    summarization_text: summary,
                     complex_name,
                     checked_time: None,
                     unloaded: false,
                     publication_date,
                     pages_count,
+                    status,
+                    error,
+                    attempts,
                 };
-                let result = documents.insert(&doc).await
-                    .inspect_err(|e| error!("Failed to insert document: {}", e));
-                respond.send(result).unwrap_or_else(|e| error!("Failed to send response for InsertDocument: {:?}", e));
+                let result = documents.upsert(&doc).await
+                    .inspect_err(|e| error!("Failed to save document: {}", e));
+                respond.send(result).unwrap_or_else(|e| error!("Failed to send response for SaveDocument: {:?}", e));
             }
             DbCommand::UpdateDocument { doc_id, summary, checked_time, unloaded, respond } => 
             {
@@ -107,6 +115,24 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Re
                     .inspect_err(|e| error!("Failed to set checked_time: {}", e));
                 respond.send(result).unwrap_or_else(|e| error!("Failed to send response for SetDocumentCheckedTime: {:?}", e));
             }
+            DbCommand::SavePage { eo_number, page, text, tokens, respond } =>
+            {
+                let result = pages.save(&eo_number, page, &text, tokens).await
+                    .inspect_err(|e| error!("Failed to save page {} of {}: {}", page, eo_number, e));
+                respond.send(result).unwrap_or_else(|e| error!("Failed to send response for SavePage: {:?}", e));
+            }
+            DbCommand::GetPages { eo_number, respond } =>
+            {
+                let result = pages.get(&eo_number).await
+                    .inspect_err(|e| error!("Failed to get pages of {}: {}", eo_number, e));
+                respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetPages: {:?}", e));
+            }
+            DbCommand::CleanupPages { days, respond } =>
+            {
+                let result = pages.delete_older_than(days).await
+                    .inspect_err(|e| error!("Failed to cleanup pages: {}", e));
+                respond.send(result).unwrap_or_else(|e| error!("Failed to send response for CleanupPages: {:?}", e));
+            }
             DbCommand::GetCalendarState { date_from, date_to, respond } => 
             {
                 info!("Check calendar state from {} to {}", date_from.to_string(), date_to.to_string());
@@ -116,5 +142,5 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Re
             }
         }
     }
-    Err(anyhow!("Database service stopped unexpectedly"))
+    Ok(())
 }

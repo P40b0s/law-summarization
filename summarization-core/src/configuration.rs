@@ -23,6 +23,22 @@ pub struct CoreConfiguration
     //максимальное количество страниц в документе которые будет обрабатывать сервис
     #[serde(default = "max_pages_count")]
     pub max_pages_count: usize,
+    //максимальное время ожидания ответа от llama на один запрос (сек)
+    #[serde(default = "ai_request_timeout_sec")]
+    pub ai_request_timeout_sec: u64,
+    //сколько раз пытаться обработать документ, завершающийся ошибкой
+    #[serde(default = "max_attempts")]
+    pub max_attempts: usize,
+    //максимальный размер фрагмента текста документа (в токенах), который отправляется в модель одним запросом,
+    //документы больше этого размера пересказываются по частям, ограничивается еще и контекстом llama
+    #[serde(default = "summary_fragment_tokens")]
+    pub summary_fragment_tokens: usize,
+    //сколько дней хранить распознанный текст страниц
+    #[serde(default = "page_cache_days")]
+    pub page_cache_days: u32,
+    //штраф за повторы при составлении краткого содержания, если не задан - используется настройка llama-server
+    #[serde(default)]
+    pub summary_repeat_penalty: Option<f32>,
 }
 
 pub fn document_types() -> Vec<String>
@@ -65,6 +81,22 @@ pub fn max_pages_count() -> usize
 {
     300
 }
+pub fn ai_request_timeout_sec() -> u64
+{
+    600
+}
+pub fn max_attempts() -> usize
+{
+    3
+}
+pub fn summary_fragment_tokens() -> usize
+{
+    100_000
+}
+pub fn page_cache_days() -> u32
+{
+    30
+}
 pub fn retro_days_period() -> usize
 {
     5
@@ -98,6 +130,11 @@ impl Default for CoreConfiguration
             publication_api_url: publication_api_url(),
             publication_base_url: publication_base_url(),
             max_pages_count: max_pages_count(),
+            ai_request_timeout_sec: ai_request_timeout_sec(),
+            max_attempts: max_attempts(),
+            summary_fragment_tokens: summary_fragment_tokens(),
+            page_cache_days: page_cache_days(),
+            summary_repeat_penalty: None,
         }
     }
 }

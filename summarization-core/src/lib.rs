@@ -5,19 +5,20 @@ mod publication_service;
 mod configuration;
 mod ai_service;
 mod scheduler;
+mod requisites;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::anyhow;
-use chrono::Days;
-pub use database::{DbCommand, start_database_service};
+use chrono::{Datelike, Days, NaiveDate};
+pub use database::{DbCommand, PageText, start_database_service};
 pub use shared::Document;
 pub use configuration::CoreConfiguration;
-use shared::{DateState, SseMessage};
+use shared::{DateState, DocumentStatus, SseMessage};
 use tokio::{spawn, sync::oneshot};
 use publication_client::{PublicationDocumentCard, ReqwestPublicationApiClient};
 pub use publication_service::PublicationService;
-pub use ai_service::{AiService, ChatCompletionRequest, MessageWithContent};
+pub use ai_service::{AiService, ChatCompletionRequest, Completion, MessageWithContent};
 pub use scheduler::Scheduler;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
@@ -25,10 +26,40 @@ use utilites::Date;
 
 use crate::scheduler::ShedulerNew;
 
+/// запас под текст инструкции в запросе на краткое содержание
+const SUMMARY_PROMPT_TOKENS: usize = 512;
+
+const OCR_PROMPT: &str = "Распознай весь текст с этого изображения дословно, без исправлений и пересказа. Запиши его в markdown формате, используй заголовки, списки и таблицы. Без комментариев, закончи, когда текст на изображении кончится";
+
+/// Пересказ части документа
+struct Fragment
+{
+    text: String,
+    tokens: usize,
+}
+
+/// Последние отправленные сообщения о прогрессе обработки
+#[derive(Default)]
+struct ProgressState
+{
+    docs: Option<SseMessage>,
+    pages: Option<SseMessage>,
+}
+
+/// Документ найденный на портале и ожидающий обработки
+struct PendingDocument
+{
+    card: PublicationDocumentCard,
+    /// количество предыдущих попыток обработки
+    attempts: i32,
+}
+
 pub struct SummarizationService
 {
     pub publication_service: PublicationService<ReqwestPublicationApiClient>,
-    pub events_stream: tokio::sync::broadcast::Sender<SseMessage>,
+    events_stream: tokio::sync::broadcast::Sender<SseMessage>,
+    /// текущий прогресс обработки, отправляется клиенту сразу при подписке
+    progress: std::sync::Mutex<ProgressState>,
     databse_service: tokio::sync::mpsc::Sender<DbCommand>,
     ai_service: AiService,
     configuration: Arc<CoreConfiguration>
@@ -51,37 +82,56 @@ impl SummarizationService
             ai_service,
             configuration: config,
             events_stream: tokio::sync::broadcast::channel(100).0,
+            progress: std::sync::Mutex::new(ProgressState::default()),
         }
     }
-    pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<SseMessage>
+    /// Подписка на события сервиса. Вместе с подпиской возвращается текущий прогресс обработки,
+    /// чтобы клиент подключившийся посреди обработки сразу ее видел
+    pub fn subscribe_events(&self) -> (Vec<SseMessage>, tokio::sync::broadcast::Receiver<SseMessage>)
     {
-        self.events_stream.subscribe()
+        // подписка под той же блокировкой что и отправка прогресса - между снимком и подпиской ничего не теряется
+        let state = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = state.docs.iter().chain(state.pages.iter()).cloned().collect();
+        (snapshot, self.events_stream.subscribe())
+    }
+
+    /// Отправляет прогресс обработки и запоминает его для новых подписчиков
+    fn send_progress(&self, message: SseMessage)
+    {
+        let mut state = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        match &message
+        {
+            SseMessage::DocsProgressInfo { .. } => state.docs = Some(message.clone()),
+            SseMessage::PagesProgressInfo { .. } => state.pages = Some(message.clone()),
+            _ => (),
+        }
+        let _ = self.events_stream.send(message);
+    }
+
+    /// Обработка пачки завершена - новым подписчикам прогресс больше не отправляется
+    fn clear_progress(&self)
+    {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = ProgressState::default();
     }
 
     pub async fn start_service(&self)
     {
         let mut interval = tokio::time::interval(Duration::from_mins(self.configuration.check_period_min as u64));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let _ = self.processig_documents_for_dates_range(self.configuration.retro_days_period).await
-            .inspect_err(|e| error!("{}", e));
+        // первый тик срабатывает сразу, пропускаем его - сразу после старта идет ретро проверка
+        interval.tick().await;
+        let today = chrono::Local::now().date_naive();
+        let start_date = today - Days::new(self.configuration.retro_days_period as u64);
+        info!("Проверка данных с {} по {}", start_date, today);
+        self.cleanup_pages().await;
+        self.check_dates(start_date, today).await;
         loop 
         {
-            let date = Date::now();
-            let documents = self.get_documents_for_date(date).await
-                .inspect_err(|e| error!("{e}"))
-                .unwrap_or(Vec::new());
-            for doc in documents
-            {
-                //добавить лимит по страницам чтобы не упал llama по лимитам токенов
-                if doc.pages_count as usize > self.configuration.max_pages_count
-                {
-                    warn!("Document {} has {} pages, skipping because it exceeds the max pages count of {}", doc.eo_number, doc.pages_count, self.configuration.max_pages_count);
-                    continue;
-                }
-                let _ = self.process_document(doc).await
-                    .inspect_err(|e| error!("{e}"));
-            }
             interval.tick().await;
+            // вчерашний день проверяем тоже, чтобы не потерять документы опубликованные после последней проверки перед полуночью
+            let today = chrono::Local::now().date_naive();
+            self.cleanup_pages().await;
+            self.check_dates(today - Days::new(1), today).await;
         }
     }
 
@@ -91,69 +141,73 @@ impl SummarizationService
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop 
         {
-            let status = self.ai_service.status().await;
-            if let Ok(s) = status
+            // отправляем всегда, чтобы клиент отличал недоступность llama от недоступности сервера
+            let message = match self.ai_service.status().await
             {
-                let _ = self.events_stream.send(SseMessage::Health {busy: s.is_processing});
-            }
+                Ok(s) => SseMessage::Health { llama_alive: true, busy: s.is_processing },
+                Err(_) => SseMessage::Health { llama_alive: false, busy: false },
+            };
+            let _ = self.events_stream.send(message);
             interval.tick().await;
         }
     }
-    async fn processig_documents_for_dates_range(&self, retro_checked_days: usize) -> anyhow::Result<()>
+    /// Ищет необработанные документы за указанный диапазон дат (включительно) и обрабатывает их
+    async fn check_dates(&self, from: NaiveDate, to: NaiveDate)
     {
-        let today = chrono::Local::now().date_naive();
-        let start_date = chrono::Local::now().checked_sub_days(Days::new(retro_checked_days as u64)).unwrap().date_naive();
-        let days_count = (today - start_date).num_days() as usize + 1;
-        let mut dates = Vec::with_capacity(days_count);
-        let mut current = start_date;
-        for _ in 0..days_count 
+        let mut pending = Vec::new();
+        for date in from.iter_days().take_while(|d| *d <= to)
         {
-            dates.push(Date::parse(current.format("%Y-%m-%d").to_string()).unwrap());
-            current += chrono::Duration::days(1);
-        };
-        info!("Проверка данных за последние {} дней", days_count);
-        for date in dates
-        {
-            let documents = self.get_documents_for_date(date).await?;
-            let docs_len = documents.len();
-            if docs_len > 0
+            let date = Date::new_date(date.day(), date.month(), date.year() as u32);
+            match self.get_documents_for_date(&date).await
             {
-                for (i, doc) in documents.into_iter().enumerate()
-                {
-                    let _ = self.events_stream.send(SseMessage::DocsProgressInfo
-                    { 
-                        count: docs_len as i32,
-                        progress: (i+1) as i32,
-                    });
-                    let _ = self.process_document(doc).await?;
-                }
+                Ok(mut docs) => pending.append(&mut docs),
+                Err(e) => error!("Ошибка получения документов за {}: {}", date, e),
             }
-           
-        };
-        Ok(())
+        }
+        self.process_documents(pending).await;
     }
 
-    async fn get_documents_for_date(&self, date: Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
+    async fn process_documents(&self, documents: Vec<PendingDocument>)
     {
-        let result = self.publication_service.search_documents(&date).await?;
+        let count = documents.len();
+        if count == 0
+        {
+            return;
+        }
+        self.send_progress(SseMessage::DocsProgressInfo { count: count as i32, progress: 0 });
+        for (i, doc) in documents.into_iter().enumerate()
+        {
+            // если llama недоступна, откладываем обработку до следующей проверки, не расходуя попытки документов
+            if let Err(e) = self.ai_service.status().await
+            {
+                warn!("llama недоступна, обработка {} документов отложена: {:#}", count - i, e);
+                // закрываем прогресс на обработанных документах, иначе клиент будет показывать незавершенную обработку
+                self.send_progress(SseMessage::DocsProgressInfo { count: i as i32, progress: i as i32 });
+                break;
+            }
+            self.handle_document(doc).await;
+            self.send_progress(SseMessage::DocsProgressInfo { count: count as i32, progress: (i + 1) as i32 });
+        }
+        self.clear_progress();
+    }
+
+    async fn get_documents_for_date(&self, date: &Date) -> anyhow::Result<Vec<PendingDocument>>
+    {
+        let result = self.publication_service.search_documents(date).await?;
         let mut for_processing = Vec::with_capacity(result.len());
         for card in result
         {
             let (db_result_sender, db_result_receiver) = oneshot::channel();
-            let _ = self.databse_service.send(DbCommand::GetDocument { eo_number: card.eo_number.clone(), respond: db_result_sender }).await?;
+            self.databse_service.send(DbCommand::GetDocument { eo_number: card.eo_number.clone(), respond: db_result_sender }).await?;
             match db_result_receiver.await?
             {
-                Ok(Some(doc)) => 
+                Ok(Some(doc)) if doc.status == DocumentStatus::Failed && (doc.attempts as usize) < self.configuration.max_attempts => 
                 {
-                    // document already exists in DB, skip
-                    info!("Document {} already exists in DB, skipping", doc.eo_number);
+                    info!("Document {} failed {} times, retrying", doc.eo_number, doc.attempts);
+                    for_processing.push(PendingDocument { card, attempts: doc.attempts });
                 }
-                Ok(None) => 
-                {
-                    // document not in DB, process it
-                    //info!("Document {} add to processing query", card.eo_number);
-                    for_processing.push(card);
-                }
+                Ok(Some(_)) => (),
+                Ok(None) => for_processing.push(PendingDocument { card, attempts: 0 }),
                 Err(e) => 
                 {
                     error!("Failed to query DB for document {}: {}", card.eo_number, e);
@@ -163,77 +217,274 @@ impl SummarizationService
         Ok(for_processing)
     }
 
-    async fn process_document(&self, card: PublicationDocumentCard) -> anyhow::Result<()>
+    /// Обрабатывает документ и сохраняет результат (успех, ошибку или пропуск) в БД
+    async fn handle_document(&self, doc: PendingDocument)
+    {
+        let PendingDocument { card, attempts } = doc;
+        // сбрасываем прогресс страниц предыдущего документа
+        self.send_progress(SseMessage::PagesProgressInfo { count: card.pages_count as i32, progress: 0 });
+        let (summary, status, error) = if card.pages_count as usize > self.configuration.max_pages_count
+        {
+            // лимит по страницам чтобы не упал llama по лимитам токенов
+            let message = format!("Документ содержит {} страниц, это больше лимита в {} страниц", card.pages_count, self.configuration.max_pages_count);
+            warn!("Document {} skipped: {}", card.eo_number, message);
+            (None, DocumentStatus::Skipped, Some(message))
+        }
+        else
+        {
+            match self.summarize_document(&card).await
+            {
+                Ok(summary) => (Some(summary), DocumentStatus::Done, None),
+                Err(e) if self.ai_service.status().await.is_err() =>
+                {
+                    // llama упала во время обработки, документ не помечаем, он будет обработан при следующей проверке
+                    warn!("llama недоступна, документ {} будет обработан позже: {:#}", card.eo_number, e);
+                    return;
+                }
+                Err(e) => 
+                {
+                    error!("Failed to process document {} (attempt {}): {:#}", card.eo_number, attempts + 1, e);
+                    (None, DocumentStatus::Failed, Some(format!("{:#}", e)))
+                }
+            }
+        };
+        let attempts = if status == DocumentStatus::Skipped { attempts } else { attempts + 1 };
+        let _ = self.save_document(card, summary, status, error, attempts).await
+            .inspect_err(|e| error!("{e}"));
+    }
+
+    /// Максимальный размер фрагмента текста (в токенах), который отправляется в модель одним запросом
+    async fn fragment_budget(&self) -> anyhow::Result<usize>
+    {
+        let context_size = self.ai_service.context_size().await?;
+        // 10% запаса на разметку чата и неточность подсчета, плюс место под инструкцию и ответ
+        let context_limit = (context_size / 10 * 9).saturating_sub(SUMMARY_PROMPT_TOKENS + ai_service::SUMMARY_MAX_TOKENS as usize);
+        let budget = context_limit.min(self.configuration.summary_fragment_tokens);
+        // фрагмент должен вмещать хотя бы две страницы или два пересказа (каждый не больше лимита ответа),
+        // иначе объединение пересказов не будет сокращать их количество
+        if budget < 2 * ai_service::PAGE_MAX_TOKENS.max(ai_service::SUMMARY_MAX_TOKENS) as usize
+        {
+            return Err(anyhow!("Слишком маленький контекст модели ({} токенов) для обработки документов", context_size));
+        }
+        Ok(budget)
+    }
+
+    /// Распознает документ постранично и составляет краткое содержание.
+    /// Текст набирается фрагментами не больше `fragment_budget`: если очередная страница не помещается во фрагмент,
+    /// накопленный фрагмент пересказывается сразу, поэтому документ любого размера обрабатывается без переполнения контекста
+    async fn summarize_document(&self, card: &PublicationDocumentCard) -> anyhow::Result<String>
     {
         info!("Processing new document {}", card.eo_number);
-        let mut texts = String::new();
+        let budget = self.fragment_budget().await?;
+        // страницы распознанные при предыдущей неудачной попытке
+        let mut cached: HashMap<i64, PageText> = self.get_cached_pages(&card.eo_number).await?
+            .into_iter()
+            .map(|p| (p.page, p))
+            .collect();
+        if !cached.is_empty()
+        {
+            info!("Document {}: {} pages already recognized, continuing", card.eo_number, cached.len());
+        }
+        let mut fragments: Vec<Fragment> = Vec::new();
+        let mut chunk = String::new();
+        let mut chunk_tokens = 0usize;
+        let mut chunk_first_page = 1;
         for page in 1..=card.pages_count
         {
-            let png = self.publication_service.get_png(&card.id, page).await?;
-            let image = recognition::bytes_to_base64url(&png);
-            let text = self.ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0)).await.unwrap();
-            texts.push_str(&text);
-            info!("Fetched PNG for document {} page {}: {} bytes", card.id, page, png.len());
-          
-            let _ = self.events_stream.send(SseMessage::PagesProgressInfo
+            let (text, page_tokens) = match cached.remove(&i64::from(page))
+            {
+                Some(cached_page) => (cached_page.text, cached_page.tokens as usize),
+                None => self.recognize_page(card, page).await?,
+            };
+            if chunk_tokens > 0 && chunk_tokens + page_tokens > budget
+            {
+                info!("Document {}: fragment of pages {}-{} ({} tokens) is full, summarizing", card.eo_number, chunk_first_page, page - 1, chunk_tokens);
+                fragments.push(self.summarize_fragment(card, &chunk, chunk_first_page, page - 1).await?);
+                chunk.clear();
+                chunk_tokens = 0;
+                chunk_first_page = page;
+            }
+            chunk.push_str(&text);
+            chunk.push('\n');
+            chunk_tokens += page_tokens;
+            info!("Document {} page {}/{} recognized, fragment tokens {}/{}", card.eo_number, page, card.pages_count, chunk_tokens, budget);
+            self.send_progress(SseMessage::PagesProgressInfo
             { 
                 count: card.pages_count as i32,
                 progress: page as i32,
             });
-            
         }
-        let command = format!("Составь краткое содержание этого документа в 2-6 предложениях, начинай в подобном формате (например если федеральный закон): \"Федеральный закон № 133-ФЗ от 25 мая 2026 года... и дальше содержание документа\", не дополняй кем подписан документ и где, так же не уточняй кем принят или одобрен, нужно только краткое содержание текста. Делай на основе следующего текста: {}", texts);
-        let message = MessageWithContent
+        // весь документ поместился в один фрагмент
+        if fragments.is_empty()
         {
-            role: "user".to_owned(),
-            content: vec![serde_json::json!({
-                "type": "text",
-                "text": command
-            })]
+            let command = format!("{} Делай на основе следующего текста: {}", requisites::summary_instruction(&card.complex_name), chunk);
+            let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
+            return Ok(requisites::ensure_requisites(&card.complex_name, summary));
+        }
+        fragments.push(self.summarize_fragment(card, &chunk, chunk_first_page, card.pages_count).await?);
+        info!("Document {} split into {} fragments, combining", card.eo_number, fragments.len());
+        // если пересказы всех фрагментов вместе не помещаются в контекст - объединяем их группами, пока не поместятся
+        while fragments.len() > 1 && fragments.iter().map(|f| f.tokens).sum::<usize>() > budget
+        {
+            let before = fragments.len();
+            let mut combined = Vec::new();
+            let mut group = String::new();
+            let mut group_tokens = 0usize;
+            for fragment in fragments
+            {
+                if group_tokens > 0 && group_tokens + fragment.tokens > budget
+                {
+                    combined.push(self.combine_fragments(&group).await?);
+                    group.clear();
+                    group_tokens = 0;
+                }
+                group.push_str(&fragment.text);
+                group.push_str("\n\n");
+                group_tokens += fragment.tokens;
+            }
+            if group_tokens > 0
+            {
+                combined.push(self.combine_fragments(&group).await?);
+            }
+            fragments = combined;
+            if fragments.len() >= before
+            {
+                return Err(anyhow!("Не удалось сократить пересказы фрагментов документа {}", card.eo_number));
+            }
+        }
+        let parts = fragments.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let command = format!("{} Ниже приведены пересказы последовательных частей одного документа, сделай итоговое краткое содержание всего документа на их основе: {}", requisites::summary_instruction(&card.complex_name), parts);
+        let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
+        Ok(requisites::ensure_requisites(&card.complex_name, summary))
+    }
+
+    /// Скачивает и распознает страницу, при ошибке повторяет один раз. Результат сохраняется в БД
+    async fn recognize_page(&self, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<(String, usize)>
+    {
+        let completion = match self.try_recognize_page(card, page).await
+        {
+            Ok(completion) => completion,
+            Err(e) =>
+            {
+                warn!("Ошибка распознавания страницы {} документа {}, повтор через 10 сек: {:#}", page, card.eo_number, e);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.try_recognize_page(card, page).await?
+            }
         };
-        let summarization = self.ai_service.chat(vec![message], Some(0.0)).await?;
+        if completion.truncated
+        {
+            warn!("Страница {} документа {} распознана не полностью: ответ обрезан по лимиту в {} токенов", page, card.eo_number, ai_service::PAGE_MAX_TOKENS);
+        }
+        let tokens = completion.usage.completion_tokens as usize;
+        // ошибка сохранения в кэш не мешает обработке документа
+        let _ = self.save_page(&card.eo_number, page, &completion.content, tokens).await
+            .inspect_err(|e| warn!("Не удалось сохранить страницу {} документа {}: {:#}", page, card.eo_number, e));
+        Ok((completion.content, tokens))
+    }
+
+    async fn try_recognize_page(&self, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<Completion>
+    {
+        let png = self.publication_service.get_png(&card.id, page).await?;
+        let image = recognition::bytes_to_base64url(&png);
+        self.ai_service.recognize_image(&image, OCR_PROMPT, Some(0.0)).await
+    }
+
+    async fn save_page(&self, eo_number: &str, page: u32, text: &str, tokens: usize) -> anyhow::Result<()>
+    {
+        let (tx, rx) = oneshot::channel();
+        self.databse_service.send(DbCommand::SavePage { eo_number: eo_number.to_owned(), page: i64::from(page), text: text.to_owned(), tokens: tokens as i64, respond: tx }).await?;
+        rx.await?
+    }
+
+    async fn get_cached_pages(&self, eo_number: &str) -> anyhow::Result<Vec<PageText>>
+    {
+        let (tx, rx) = oneshot::channel();
+        self.databse_service.send(DbCommand::GetPages { eo_number: eo_number.to_owned(), respond: tx }).await?;
+        rx.await?
+    }
+
+    /// Удаляет распознанные страницы старше `page_cache_days` дней
+    async fn cleanup_pages(&self)
+    {
+        let (tx, rx) = oneshot::channel();
+        if self.databse_service.send(DbCommand::CleanupPages { days: self.configuration.page_cache_days, respond: tx }).await.is_err()
+        {
+            return;
+        }
+        match rx.await
+        {
+            Ok(Ok(deleted)) if deleted > 0 => info!("Удалено {} распознанных страниц старше {} дней", deleted, self.configuration.page_cache_days),
+            Ok(Err(e)) => error!("Ошибка очистки распознанных страниц: {:#}", e),
+            _ => (),
+        }
+    }
+
+    /// Пересказ части документа, сохраняет все существенные положения для итогового краткого содержания
+    async fn summarize_fragment(&self, card: &PublicationDocumentCard, text: &str, first_page: u32, last_page: u32) -> anyhow::Result<Fragment>
+    {
+        let pages = card.pages_count;
+        let document = requisites::first_line(&card.complex_name).unwrap_or("документ");
+        let command = format!("Это фрагмент документа \"{}\", страницы {}-{} из {}. Перескажи его содержание подробно, но сжато: сохрани все существенные положения, изменения, сроки и суммы. Без комментариев, только пересказ. Текст фрагмента: {}", document, first_page, last_page, pages, text);
+        let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
+        Ok(Fragment
+        {
+            text: format!("Страницы {}-{}: {}", first_page, last_page, completion.content),
+            tokens: completion.usage.completion_tokens as usize,
+        })
+    }
+
+    /// Объединяет несколько пересказов последовательных фрагментов в один
+    async fn combine_fragments(&self, fragments: &str) -> anyhow::Result<Fragment>
+    {
+        let command = format!("Ниже пересказы последовательных частей одного документа. Объедини их в один связный пересказ, сохрани вид документа, номер и дату если они есть, все существенные положения, изменения, сроки и суммы. Без комментариев, только пересказ. Пересказы: {}", fragments);
+        let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
+        Ok(Fragment
+        {
+            text: completion.content,
+            tokens: completion.usage.completion_tokens as usize,
+        })
+    }
+
+    async fn save_document(&self, card: PublicationDocumentCard, summary: Option<String>, status: DocumentStatus, error: Option<String>, attempts: i32) -> anyhow::Result<()>
+    {
         let (db_result_sender, db_result_receiver) = oneshot::channel();
-        self.databse_service.send(DbCommand::InsertDocument 
+        self.databse_service.send(DbCommand::SaveDocument 
         { 
             doc_id: card.id.clone(),
             publication_date: card.publish_date_short.clone(),
             eo_number: card.eo_number,
             complex_name: card.complex_name,
-            summary: Some(summarization),
+            summary,
+            status,
+            error,
+            attempts,
             respond: db_result_sender,
             pages_count: card.pages_count as i32
         }).await?;
-        match db_result_receiver.await?
+        if let Err(e) = db_result_receiver.await?
         {
-            Ok(_) => 
+            return Err(anyhow!("Ошибка `{}` при добавлении документа {} в базу данных!", e, card.id));
+        }
+        info!("Document {} saved to DB", card.id);
+        let (db_result_sender, db_result_receiver) = oneshot::channel();
+        self.databse_service.send(DbCommand::GetCalendarState { date_from: card.publish_date_short.clone(), date_to: card.publish_date_short, respond: db_result_sender }).await?;
+        if let Ok(mut r) = db_result_receiver.await?
+        {
+            if let Some(item) = r.pop()
             {
-                info!("Document {} saved to DB", card.id);
-                let (db_result_sender, db_result_receiver) = oneshot::channel();
-                self.databse_service.send(DbCommand::GetCalendarState { date_from: card.publish_date_short.clone(), date_to: card.publish_date_short, respond: db_result_sender }).await?;
-                if let Ok(mut r) = db_result_receiver.await?
-                {
-                    if let Some(item) = r.pop()
+                let _ = self.events_stream.send(SseMessage::CalendarUpdate 
+                { 
+                    date: item.publication_date,
+                    state: DateState
                     {
-                        let _ = self.events_stream.send(SseMessage::CalendarUpdate 
-                        { 
-                            date: item.publication_date,
-                            state: DateState
-                            {
-                                checked: item.checked_count as i32,
-                                unloaded: item.unloaded_count as i32,
-                                count: item.total_count as i32,
-                            } 
-                        });
-                    }
-                }
-               Ok(())
-            },
-            Err(e) => 
-            {
-                error!("Failed to save document {} to DB: {}", card.id, e);
-                Err( anyhow!("Ошибка `{}` при добавлении документа {} в базу данных!", e, card.id))
+                        checked: item.checked_count as i32,
+                        unloaded: item.unloaded_count as i32,
+                        count: item.total_count as i32,
+                    } 
+                });
             }
         }
+        Ok(())
     }
     pub async fn get_calendar_state(&self, date_from: Date, date_to: Date) -> anyhow::Result<shared::CalendarResponse>
     {
@@ -281,7 +532,7 @@ impl SummarizationService
         }
     }
 
-    pub async fn update_document(&self, doc: Document) -> anyhow::Result<shared::CalendarResponse>
+    pub async fn update_document(&self, doc: Document) -> anyhow::Result<shared::UpdateDocumentResponse>
     {
         let (db_result_sender, db_result_receiver) = oneshot::channel();
         self.databse_service.send(DbCommand::UpdateDocument { doc_id: doc.doc_id.clone(), summary: doc.summarization_text, checked_time: doc.checked_time, unloaded: doc.unloaded, respond: db_result_sender }).await?;
@@ -289,8 +540,12 @@ impl SummarizationService
         {
             Ok(_) => 
             {
-               let result = self.get_calendar_state(doc.publication_date.clone(), doc.publication_date.clone()).await;
-               result
+                let (db_result_sender, db_result_receiver) = oneshot::channel();
+                self.databse_service.send(DbCommand::GetDocument { eo_number: doc.eo_number.clone(), respond: db_result_sender }).await?;
+                let document = db_result_receiver.await??
+                    .ok_or_else(|| anyhow!("Документ {} не найден в базе данных", doc.eo_number))?;
+                let calendar = self.get_calendar_state(document.publication_date.clone(), document.publication_date.clone()).await?;
+                Ok(shared::UpdateDocumentResponse { document, calendar })
             },
             Err(e) => 
             {
@@ -377,6 +632,7 @@ impl SummarizationService
 // }
 
 
+#[cfg(test)]
 mod tests
 {
     use super::*;
@@ -425,6 +681,7 @@ use utilites::Date;
     
     
     #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru и в llama, запуск: cargo test -- --ignored"]
     async fn test_recognition()
     {
         crate::logger::init();
@@ -442,7 +699,7 @@ use utilites::Date;
             {
                 let png = service.get_png(&doc.id, page).await.unwrap();
                 let image = recognition::bytes_to_base64url(&png);
-                let text = ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0)).await.unwrap();
+                let text = ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0)).await.unwrap().content;
                 std::fs::write(format!("document_{}_page_{}.png", doc.number, page), &png).unwrap();
                 std::fs::write(format!("document_{}_page_{}.md", doc.number, page), &text).unwrap();
                 texts.push_str(&text);

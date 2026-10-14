@@ -2,9 +2,11 @@ mod connection;
 mod documents;
 mod commands;
 mod service;
+mod pages;
 use std::collections::HashMap;
 
 pub use commands::DbCommand;
+pub use pages::PageText;
 use documents::DocumentsDbo;
 pub use service::start_database_service;
 use shared::Document;
@@ -35,6 +37,9 @@ impl From<DocumentsDbo> for Document
             checked_time: dbo.checked_time,
             unloaded: dbo.unloaded,
             pages_count: dbo.pages_count,
+            status: dbo.status,
+            error: dbo.error,
+            attempts: dbo.attempts,
         }
     }
 }

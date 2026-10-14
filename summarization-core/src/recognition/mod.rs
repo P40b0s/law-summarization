@@ -6,6 +6,7 @@ use tracing::info;
 
 
 #[test]
+#[ignore = "нужен локальный файл /home/phobos/Документы/000001.png"]
 fn recognition_test()
 {
   test_recognition().unwrap();

@@ -6,7 +6,8 @@ use crate::database::documents;
 pub enum DbCommand 
 {
     // Document commands
-    InsertDocument 
+    /// Сохранить результат обработки документа (insert или update)
+    SaveDocument 
     {
         doc_id: String,
         publication_date: utilites::Date,
@@ -14,6 +15,9 @@ pub enum DbCommand
         complex_name: String,
         summary: Option<String>,
         pages_count: i32,
+        status: shared::DocumentStatus,
+        error: Option<String>,
+        attempts: i32,
         respond: oneshot::Sender<anyhow::Result<()>>,
     },
     UpdateDocument 
@@ -58,6 +62,27 @@ pub enum DbCommand
         eo_number: String,
         checked_time: Option<utilites::Date>,
         respond: oneshot::Sender<anyhow::Result<()>>,
+    },
+    /// Сохранить распознанный текст страницы
+    SavePage
+    {
+        eo_number: String,
+        page: i64,
+        text: String,
+        tokens: i64,
+        respond: oneshot::Sender<anyhow::Result<()>>,
+    },
+    /// Получить ранее распознанные страницы документа
+    GetPages
+    {
+        eo_number: String,
+        respond: oneshot::Sender<anyhow::Result<Vec<super::PageText>>>,
+    },
+    /// Удалить распознанные страницы старше указанного количества дней
+    CleanupPages
+    {
+        days: u32,
+        respond: oneshot::Sender<anyhow::Result<u64>>,
     },
     GetCalendarState 
     {

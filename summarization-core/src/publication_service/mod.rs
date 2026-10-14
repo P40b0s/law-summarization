@@ -54,6 +54,7 @@ impl<T: PublicationApiClient> PublicationService<T>
 }
 
 
+#[cfg(test)]
 mod tests
 {
     use super::*;
@@ -65,6 +66,7 @@ use tracing::info;
     use std::sync::Arc;
 
     #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: cargo test -- --ignored"]
     async fn test_fetch_document() 
     {
         crate::logger::init();
@@ -76,7 +78,8 @@ use tracing::info;
         info!("Fetched {} documents for date {}", result.len(), date);
     }
 
-     #[tokio::test]
+    #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: cargo test -- --ignored"]
     async fn test_get_png() 
     {
         crate::logger::init();

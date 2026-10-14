@@ -1,8 +1,8 @@
 use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
-use axum::{Extension, Json, Router, body::Body, extract::{ConnectInfo, DefaultBodyLimit, Path, State}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, Sse, sse::Event}, routing::{get, post}};
+use axum::{Extension, Json, Router, body::Body, extract::{ConnectInfo, DefaultBodyLimit, Path, State}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::{Stream, stream};
 use serde::Serialize;
-use shared::{CalendarRequest, CalendarResponse, DateState, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, PageResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
+use shared::{CalendarRequest, CalendarResponse, DateState, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio::{fs::create_dir_all, io::AsyncWriteExt};
 use tokio_stream::StreamExt;
 use tower_http::trace::{DefaultMakeSpan, TraceLayer};
@@ -175,15 +175,13 @@ pub async fn get_page(
     Json(req): Json<PageRequest>)
 -> Result<Response<Body>, AppError>
 {
-    let page = app_state.summarization_service.publication_service.get_png(&req.id, req.page_number as u32).await?;
-    let page = PageResponse
-    {
-        page: page.to_vec(),
-        page_number: req.page_number
-    };
+    let page_number = u32::try_from(req.page_number)
+        .map_err(|_| AppError::BadRequest(format!("Некорректный номер страницы: {}", req.page_number)))?;
+    let page = app_state.summarization_service.publication_service.get_png(&req.id, page_number).await?;
     Ok((
         StatusCode::OK,
-        Json(page),
+        [(header::CONTENT_TYPE, "image/png")],
+        page,
     ).into_response())
 }
 
@@ -193,8 +191,10 @@ async fn sse_handler(
      State(app_state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> 
 {
-    let rx = app_state.summarization_service.subscribe_events();
-    let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
+    let (snapshot, rx) = app_state.summarization_service.subscribe_events();
+    // сначала текущий прогресс обработки, потом новые события
+    let stream = tokio_stream::iter(snapshot.into_iter().map(Ok))
+        .chain(tokio_stream::wrappers::BroadcastStream::new(rx))
         .filter_map(|result|
         {
             match result 
@@ -209,7 +209,8 @@ async fn sse_handler(
                 Err(_) => None,
             }
         });
-    Sse::new(stream)
+    // комментарий-пинг раз в 15 сек не дает прокси закрыть простаивающее соединение
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 // pub async fn delete_document(
 //     ConnectInfo(_): ConnectInfo<SocketAddr>,
