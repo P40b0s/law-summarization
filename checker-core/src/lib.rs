@@ -394,9 +394,14 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         while let Some(job) = jobs.recv().await
         {
             let report_id = job.report_id;
-            match self.store.claim(report_id).await
+            let trigger = match self.store.claim(report_id).await
             {
-                Ok(Some(report)) => self.publish(report),
+                Ok(Some(report)) =>
+                {
+                    let trigger = report.trigger;
+                    self.publish(report);
+                    trigger
+                }
                 // отменен в очереди
                 Ok(None) => continue,
                 Err(e) =>
@@ -404,7 +409,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                     error!("{:#}", e);
                     continue;
                 }
-            }
+            };
             let mut cancel = self.cancel.subscribe();
             let cancelled = async move
             {
@@ -417,7 +422,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             // при отмене прерывается текущий документ: скачивание страниц и запрос к модели
             let (status, error) = tokio::select!
             {
-                result = self.run_job(job) => match result
+                result = self.run_job(job, trigger) => match result
                 {
                     Ok(warning) => (ReportStatus::Done, warning),
                     Err(e) =>
@@ -441,7 +446,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     }
 
     /// Проверяет документы периода. `Ok(Some)` - отчет выполнен, но не за все дни удалось получить документы
-    async fn run_job(&self, job: Job) -> anyhow::Result<Option<String>>
+    async fn run_job(&self, job: Job, trigger: ReportTrigger) -> anyhow::Result<Option<String>>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
         let mut failed_days = Vec::new();
@@ -476,12 +481,32 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             info!("Отчет проверки {}: {} документов уже проверено, продолжение", job.report_id, checked.len());
         }
+        // по расписанию проверяются только новые документы: проверенные в других отчетах за этот день (ручной
+        // проверкой и т.п.) копируются. Ручная проверка проверяет все заново - ее запускают и чтобы пересчитать
+        // день с новыми параметрами
+        let reusable = match trigger
+        {
+            ReportTrigger::Schedule => self.store.reusable_results(job.report_id, job.from, job.to).await?,
+            ReportTrigger::Manual => Default::default(),
+        };
+        let mut copied = 0;
         for card in documents.iter().filter(|d| !checked.contains(&d.eo_number))
         {
+            if let Some(&source) = reusable.get(&card.eo_number)
+            {
+                self.publish(self.store.copy_results(job.report_id, source, card).await
+                    .with_context(|| format!("Документ {}", card.eo_number))?);
+                copied += 1;
+                continue;
+            }
             let outcomes = self.check_document(card, false).await;
             let report = self.store.save_results(job.report_id, card, &outcomes).await
                 .with_context(|| format!("Документ {}", card.eo_number))?;
             self.publish(report);
+        }
+        if copied > 0
+        {
+            info!("Отчет проверки {}: {} документов уже были проверены в других отчетах, результаты скопированы", job.report_id, copied);
         }
         Ok((!failed_days.is_empty()).then(|| format!("Не удалось получить документы за {}", failed_days.join(", "))))
     }
@@ -755,6 +780,37 @@ mod tests
         assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "скачаны страницы только непроверенного документа");
         assert_eq!(service.resume(id).await.unwrap(), Resume::NotResumable(ReportStatus::Done));
         assert_eq!(service.resume(id + 100).await.unwrap(), Resume::NotFound);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_checks_only_new_documents()
+    {
+        let path = std::env::temp_dir().join(format!("checker-reuse-{}.sq3", std::process::id()));
+        let mut configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+        configuration.title.enabled = false;
+        let source = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        let service = CheckerService::start(configuration, Arc::clone(&source), Arc::clone(&source), path.to_str().unwrap()).await.unwrap();
+        let mut events = service.subscribe();
+        let day = Local::now().date_naive() - Days::new(1);
+        // днем вручную проверен документ 1, к ночи опубликован документ 2
+        let manual = service.store.create_report(day, day, ReportTrigger::Manual).await.unwrap().id;
+        service.store.save_results(manual, &store::test_card("1"), &[Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Failed, None, None)]).await.unwrap();
+        service.store.finish(manual, ReportStatus::Done, None).await.unwrap();
+
+        let scheduled = service.enqueue(day, day, ReportTrigger::Schedule).await.unwrap();
+        let report = wait_for(&mut events, |r| r.id == scheduled && r.status == ReportStatus::Done).await;
+        // документ 1 - скопированная проблема, документ 2 - белые страницы тестового источника
+        assert_eq!((report.documents, report.processed, report.problems, report.pages_processed), (2, 2, 2, 6));
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "проверен только новый документ");
+
+        // ручная проверка того же дня - все заново
+        let again = service.run_manual(day, day).await.unwrap();
+        wait_for(&mut events, |r| r.id == again && r.status == ReportStatus::Done).await;
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 9);
         for suffix in ["", "-wal", "-shm"]
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));

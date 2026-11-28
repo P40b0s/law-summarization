@@ -157,6 +157,52 @@ impl ReportStore
             .await?)
     }
 
+    /// Документы, проверенные в других отчетах за пересекающийся период: ЕО номер -> последний такой отчет.
+    /// Документы, у которых там есть проверка с ошибкой выполнения (`error`), не берутся - их нужно проверить заново
+    pub async fn reusable_results(&self, id: i64, from: NaiveDate, to: NaiveDate) -> Result<std::collections::HashMap<String, i64>>
+    {
+        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT c.eo_number, MAX(c.report_id) FROM check_results c \
+            JOIN check_reports r ON r.id = c.report_id \
+            WHERE r.id <> ? AND r.date_from <= ? AND r.date_to >= ? \
+            AND NOT EXISTS (SELECT 1 FROM check_results e WHERE e.report_id = c.report_id AND e.eo_number = c.eo_number AND e.status = ?) \
+            GROUP BY c.eo_number")
+            .bind(id)
+            .bind(to.to_string())
+            .bind(from.to_string())
+            .bind(CheckStatus::Error.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .context("Не удалось найти проверенные документы")?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Результаты документа из отчета `source` в отчет `id`, прогресс отчета - как после проверки документа
+    pub async fn copy_results(&self, id: i64, source: i64, card: &PublicationDocumentCard) -> Result<CheckReportInfo>
+    {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT OR REPLACE INTO check_results (report_id, eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details) \
+            SELECT ?, eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details FROM check_results WHERE report_id = ? AND eo_number = ?")
+            .bind(id)
+            .bind(source)
+            .bind(&card.eo_number)
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query(concat!("UPDATE check_reports SET processed = processed + 1, pages_processed = pages_processed + ?, \
+            problems = problems + EXISTS (SELECT 1 FROM check_results WHERE report_id = ? AND eo_number = ? AND status IN (?, ?, ?)) \
+            WHERE id = ? RETURNING ", report_columns!()))
+            .bind(card.pages_count)
+            .bind(id)
+            .bind(&card.eo_number)
+            .bind(CheckStatus::Warning.as_str())
+            .bind(CheckStatus::Failed.as_str())
+            .bind(CheckStatus::Error.as_str())
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await.context("Не удалось скопировать результаты проверки")?;
+        report_from_row(&row)
+    }
+
     /// ЕО номера уже проверенных документов отчета: при продолжении они пропускаются
     pub async fn checked_documents(&self, id: i64) -> Result<std::collections::HashSet<String>>
     {
@@ -602,6 +648,32 @@ mod tests
         // отмененный тоже продолжается
         store.cancel_queued(id).await.unwrap();
         assert!(store.resume(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn reuse_results_of_other_reports()
+    {
+        let store = store().await;
+        let day = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let other_day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        // ручная за период с этим днем: документ 1 с проблемой, документ 2 с ошибкой выполнения
+        let manual = store.create_report(day - chrono::Days::new(1), day, ReportTrigger::Manual).await.unwrap().id;
+        store.save_results(manual, &card("1"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, Some("пусто".to_owned()), None),
+            Outcome::new(CheckKind::Title, CheckStatus::Passed, None, None)]).await.unwrap();
+        store.save_results(manual, &card("2"), &[Outcome::new(CheckKind::Title, CheckStatus::Error, None, None)]).await.unwrap();
+        // другой день - не подходит
+        let unrelated = store.create_report(other_day, other_day, ReportTrigger::Manual).await.unwrap().id;
+        store.save_results(unrelated, &card("3"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None, None)]).await.unwrap();
+
+        let scheduled = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+        let reusable = store.reusable_results(scheduled, day, day).await.unwrap();
+        assert_eq!(reusable, [("1".to_owned(), manual)].into(), "с ошибкой и за другой день не берутся");
+
+        let report = store.copy_results(scheduled, manual, &card("1")).await.unwrap();
+        assert_eq!((report.processed, report.problems, report.pages_processed), (1, 1, 3));
+        let (_, results) = store.report(scheduled).await.unwrap().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!((results[0].status, results[0].message.as_deref()), (CheckStatus::Failed, Some("пусто")));
     }
 
     #[tokio::test]

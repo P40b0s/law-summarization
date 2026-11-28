@@ -52,7 +52,7 @@ impl<T: PublicationApiClient> PublicationService<T>
             return Ok(Arc::clone(list));
         }
         let mut list = self.client.get_signatory_authorites().await.context("Не удалось получить справочник подписантов")?;
-        list.sort_by(|a, b| b.weight.cmp(&a.weight));
+        list.sort_by_key(|a| std::cmp::Reverse(a.weight));
         let list = Arc::new(list);
         *cached = Some((Instant::now(), Arc::clone(&list)));
         Ok(list)
@@ -63,7 +63,7 @@ impl<T: PublicationApiClient> PublicationService<T>
     {
         let mut types = self.client.get_documents_types(Some(signatory_id)).await
             .with_context(|| format!("Не удалось получить виды документов подписанта {}", signatory_id))?;
-        types.sort_by(|a, b| b.weight.cmp(&a.weight));
+        types.sort_by_key(|t| std::cmp::Reverse(t.weight));
         Ok(types)
     }
 }
