@@ -13,6 +13,11 @@ use tokio::{sync::watch, time::{Instant, sleep}};
 use tracing::error;
 
 use crate::{configuration::Configuration, signals::{ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
+
+/// Сервер шлет Health раз в 10 сек, но перед отправкой опрашивает llama (таймаут до 5 сек),
+/// поэтому интервал между пингами плавает 5..15 сек. Считаем сервер недоступным только после
+/// ~3 пропущенных пингов, иначе во время обработки значок недоступности мигает.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Deserialize, Debug, Clone)]
 pub struct ServerErrorResponse
 {
@@ -69,23 +74,23 @@ impl ApiClient
                 let last_ping = *receiver.borrow();
                 let elapsed = last_ping.elapsed();
 
-                if elapsed >= Duration::from_secs(10) 
+                if elapsed >= HEALTH_TIMEOUT
                 {
                     // Таймаут превышен! Отправляем false в Dart
                     ServiceHealth { alive: false, llama_alive: false, busy: false }.send_signal_to_dart();
                     
                     // Чтобы не спамить в Dart каждые миллисекунды после таймаута, 
-                    // ждем фиксированные 10 секунд до следующей проверки (или пока не придет новый пинг)
+                    // ждем до следующей проверки (или пока не придет новый пинг)
                     tokio::select! 
                     {
-                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        _ = tokio::time::sleep(HEALTH_TIMEOUT) => {}
                         _ = receiver.changed() => {}
                     }
                 } 
                 else 
                 {
-                    // Если пинг был недавно, спим ровно столько, сколько осталось до лимита в 10 сек
-                    let time_left = Duration::from_secs(10) - elapsed;
+                    // Если пинг был недавно, спим ровно столько, сколько осталось до лимита
+                    let time_left = HEALTH_TIMEOUT - elapsed;
                     tokio::select! 
                     {
                         _ = tokio::time::sleep(time_left) => {}
