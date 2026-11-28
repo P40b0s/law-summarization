@@ -472,7 +472,11 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             anyhow::bail!("Не удалось получить документы за {}", failed_days.join(", "));
         }
-        let pages: u64 = documents.iter().map(|d| u64::from(d.pages_count)).sum();
+        // прогресс по страницам, которые действительно проверяются: у документов длиннее max_pages только первая
+        // (наименование). Считается один раз на прогон: смена параметров посреди прогона не сбивает прогресс
+        let cfg = self.configuration.load_full();
+        let check_pages: Vec<u32> = documents.iter().map(|d| checked_pages(d, &cfg)).collect();
+        let pages: u64 = check_pages.iter().map(|&p| u64::from(p)).sum();
         info!("Отчет проверки {}: {} документов ({} страниц) с {} по {}", job.report_id, documents.len(), pages, job.from, job.to);
         self.publish(self.store.set_documents(job.report_id, documents.len(), pages).await?);
         // продолжение прерванного отчета: проверенные документы уже в результатах
@@ -490,17 +494,17 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             ReportTrigger::Manual => Default::default(),
         };
         let mut copied = 0;
-        for card in documents.iter().filter(|d| !checked.contains(&d.eo_number))
+        for (card, &pages) in documents.iter().zip(&check_pages).filter(|(d, _)| !checked.contains(&d.eo_number))
         {
             if let Some(&source) = reusable.get(&card.eo_number)
             {
-                self.publish(self.store.copy_results(job.report_id, source, card).await
+                self.publish(self.store.copy_results(job.report_id, source, card, pages).await
                     .with_context(|| format!("Документ {}", card.eo_number))?);
                 copied += 1;
                 continue;
             }
             let outcomes = self.check_document(card, false).await;
-            let report = self.store.save_results(job.report_id, card, &outcomes).await
+            let report = self.store.save_checked(job.report_id, card, pages, &outcomes).await
                 .with_context(|| format!("Документ {}", card.eo_number))?;
             self.publish(report);
         }
@@ -602,6 +606,12 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
 }
 
 /// Сколько ждать до ближайшего `at` (сегодня, если еще не наступило, иначе завтра)
+/// Сколько страниц документа проверяется: все (пустые страницы), у длинных - только первая для наименования
+fn checked_pages(card: &PublicationDocumentCard, cfg: &CheckerConfiguration) -> u32
+{
+    if card.pages_count <= cfg.max_pages { card.pages_count } else { u32::from(cfg.title.enabled) }
+}
+
 fn until_next(now: NaiveDateTime, at: NaiveTime) -> Duration
 {
     let mut next = now.date().and_time(at);
@@ -947,6 +957,18 @@ mod tests
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
+    }
+
+    #[test]
+    fn progress_counts_only_checked_pages()
+    {
+        let mut cfg = CheckerConfiguration { max_pages: 2, ..CheckerConfiguration::default() };
+        let card = store::test_card("1");
+        assert_eq!(checked_pages(&card, &cfg), 1, "длинный документ: только первая страница для наименования");
+        cfg.title.enabled = false;
+        assert_eq!(checked_pages(&card, &cfg), 0);
+        cfg.max_pages = 3;
+        assert_eq!(checked_pages(&card, &cfg), 3);
     }
 
     #[test]

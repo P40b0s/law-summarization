@@ -106,7 +106,7 @@ fn write_differences(message: &mut String, differences: &[TitleDifference])
 async fn model_verdict<T: PageModel>(model: &T, card: &PublicationDocumentCard, title: &str, differences: &[TitleDifference]) -> anyhow::Result<TitleModelVerdict>
 {
     let answer = model.ask_page(card, 1, &verdict_prompt(title, differences)).await?;
-    parse_verdict(&answer)
+    parse_verdict(&answer, title)
 }
 
 fn verdict_prompt(title: &str, differences: &[TitleDifference]) -> String
@@ -118,16 +118,22 @@ fn verdict_prompt(title: &str, differences: &[TitleDifference]) -> String
     {
         let _ = writeln!(prompt, "- в карточке «{}», в распознанном тексте «{}»", d.card, d.page);
     }
-    prompt.push_str("\nРаспознавание могло ошибиться. Найди наименование документа на изображении, прочитай его внимательно \
-        и сравни с наименованием из карточки буква в букву. Регистр, пробелы, переносы строк, кавычки и разрядка не важны.\n\
+    // модель путала распознанный текст с карточкой (0300202611240013: «в карточке Бурятии» - так было
+    // в распознанном тексте), поэтому роли полей и источник сравнения описаны явно
+    prompt.push_str("\nРаспознавание могло ошибиться, распознанный текст не источник истины. Найди наименование документа \
+        на изображении, прочитай его внимательно и сравни с наименованием из карточки буква в букву. Регистр, пробелы, \
+        переносы строк, кавычки и разрядка не важны.\n\
         Ответь только JSON без пояснений. Если наименования совпадают: {\"match\": true}\n\
-        Если не совпадают: {\"match\": false, \"differences\": [{\"card\": \"слово из карточки\", \"page\": \"как это слово написано на странице\"}]}\n\
-        В differences только отличающиеся слова, не больше трех слов в фрагменте, наименование целиком не переписывай.");
+        Если не совпадают: {\"match\": false, \"differences\": [{\"card\": \"слово из карточки\", \"page\": \"как это слово написано на изображении\"}]}\n\
+        card - слово точно как в наименовании из карточки выше, page - как оно напечатано на изображении (не из распознанного \
+        текста). Без квадратных скобок. В differences только отличающиеся слова, не больше трех слов в фрагменте, \
+        наименование целиком не переписывай.");
     prompt
 }
 
 /// Ответ модели: JSON, возможно в блоке кода или с текстом вокруг
-fn parse_verdict(answer: &str) -> anyhow::Result<TitleModelVerdict>
+/// `title` - наименование из карточки: отличия модели, которых в нем нет, - выдумка или перепутанные поля
+fn parse_verdict(answer: &str, title: &str) -> anyhow::Result<TitleModelVerdict>
 {
     #[derive(Deserialize)]
     struct Answer
@@ -150,8 +156,25 @@ fn parse_verdict(answer: &str) -> anyhow::Result<TitleModelVerdict>
     {
         anyhow::bail!("модель ответила «не совпадает», но приведенные ею фрагменты одинаковы");
     }
+    // «в карточке» должно быть взято из карточки. Модель путала поля и приписывала карточке распознанный текст:
+    // «не совпадает» с такими отличиями - противоречие, решает оператор (остается warning)
+    let card_text = Normalized::new(title).chars;
+    let in_card = |fragment: &str|
+    {
+        let fragment = Normalized::new(fragment).chars;
+        fragment.is_empty() || card_text.windows(fragment.len()).any(|w| w == fragment)
+    };
+    if !answer.matches && !answer.differences.is_empty() && !answer.differences.iter().any(|d| in_card(&d.card))
+    {
+        anyhow::bail!("модель ответила «не совпадает», но приведенных ею фрагментов «в карточке» в карточке нет: {}",
+            answer.differences.iter().map(|d| format!("«{}»", d.card)).collect::<Vec<_>>().join(", "));
+    }
     // модель часто переписывает наименование целиком: остаются только отличающиеся слова с контекстом
-    let differences = answer.differences.iter().filter_map(|d| shorten(&d.card, &d.page)).take(MODEL_DIFFERENCES).collect();
+    let differences = answer.differences.iter()
+        .filter(|d| in_card(&d.card))
+        .filter_map(|d| shorten(&d.card, &d.page))
+        .take(MODEL_DIFFERENCES)
+        .collect();
     Ok(TitleModelVerdict { matches: answer.matches, differences })
 }
 
@@ -598,9 +621,26 @@ mod tests
         assert!(shorten("О ВНЕСЕНИИ изменений", "о внесении, изменений").is_none());
         let verdict = parse_verdict(r#"{"match": false, "differences": [
             {"card": "О порядке выдачи разрешений на строительство объектов", "page": "О порядке выдачи разрешений на снос объектов"},
-            {"card": "одинаково", "page": "Одинаково"}]}"#).unwrap();
+            {"card": "одинаково", "page": "Одинаково"}]}"#, "О порядке выдачи разрешений на строительство объектов одинаково").unwrap();
         assert_eq!(verdict.differences.len(), 1);
         assert_eq!(verdict.differences[0].card, "… разрешений на строительство объектов");
+    }
+
+    /// 0300202611240013: на странице «Республики Бурятия», распознано «Бурятии», модель приписала распознанное карточке
+    #[test]
+    fn model_differences_not_from_card_are_contradiction()
+    {
+        let title = "О внесении изменений в постановление Правительства Республики Бурятия от 01.12.2025 № 705";
+        let swapped = r#"{"match": false, "differences": [{"card": "Буряти[]и", "page": "Бурятия"}]}"#;
+        let e = parse_verdict(swapped, title).unwrap_err();
+        assert!(e.to_string().contains("в карточке нет"), "{e}");
+        // настоящая опечатка: фрагмент карточки есть в карточке
+        let verdict = parse_verdict(r#"{"match": false, "differences": [{"card": "Бурятия", "page": "Бурятии"}]}"#, title).unwrap();
+        assert_eq!((verdict.matches, verdict.differences.len()), (false, 1));
+        // выдуманное отличие рядом с настоящим отбрасывается
+        let verdict = parse_verdict(r#"{"match": false, "differences": [{"card": "Бурятия", "page": "Бурятии"}, {"card": "Калмыкия", "page": "Калмыкии"}]}"#, title).unwrap();
+        assert_eq!(verdict.differences.len(), 1);
+        assert!(parse_verdict(r#"{"match": true}"#, title).unwrap().matches);
     }
 
     #[test]

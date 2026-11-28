@@ -177,7 +177,7 @@ impl ReportStore
     }
 
     /// Результаты документа из отчета `source` в отчет `id`, прогресс отчета - как после проверки документа
-    pub async fn copy_results(&self, id: i64, source: i64, card: &PublicationDocumentCard) -> Result<CheckReportInfo>
+    pub async fn copy_results(&self, id: i64, source: i64, card: &PublicationDocumentCard, pages: u32) -> Result<CheckReportInfo>
     {
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT OR REPLACE INTO check_results (report_id, eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details) \
@@ -190,7 +190,7 @@ impl ReportStore
         let row = sqlx::query(concat!("UPDATE check_reports SET processed = processed + 1, pages_processed = pages_processed + ?, \
             problems = problems + EXISTS (SELECT 1 FROM check_results WHERE report_id = ? AND eo_number = ? AND status IN (?, ?, ?)) \
             WHERE id = ? RETURNING ", report_columns!()))
-            .bind(card.pages_count)
+            .bind(pages)
             .bind(id)
             .bind(&card.eo_number)
             .bind(CheckStatus::Warning.as_str())
@@ -224,7 +224,7 @@ impl ReportStore
             .transpose()
     }
 
-    /// Найденные документы и сумма их страниц
+    /// Найденные документы и сколько их страниц будет проверено
     pub async fn set_documents(&self, id: i64, documents: usize, pages: u64) -> Result<CheckReportInfo>
     {
         let row = sqlx::query(concat!("UPDATE check_reports SET documents = ?, pages = ? WHERE id = ? RETURNING ", report_columns!()))
@@ -237,8 +237,16 @@ impl ReportStore
         report_from_row(&row)
     }
 
-    /// Результаты проверок документа и прогресс отчета - одной транзакцией
+    /// Результаты проверок документа и прогресс отчета (все страницы документа проверены)
+    #[cfg(test)]
     pub async fn save_results(&self, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<CheckReportInfo>
+    {
+        self.save_checked(id, card, card.pages_count, outcomes).await
+    }
+
+    /// Результаты проверок документа и прогресс отчета - одной транзакцией. `pages` - сколько страниц документа
+    /// проверялось (у длинных документов только первая)
+    pub async fn save_checked(&self, id: i64, card: &PublicationDocumentCard, pages: u32, outcomes: &[Outcome]) -> Result<CheckReportInfo>
     {
         let mut tx = self.pool.begin().await?;
         insert_results(&mut tx, id, card, outcomes).await?;
@@ -246,7 +254,7 @@ impl ReportStore
         let row = sqlx::query(concat!("UPDATE check_reports SET processed = processed + 1, problems = problems + ?, \
             pages_processed = pages_processed + ? WHERE id = ? RETURNING ", report_columns!()))
             .bind(problem)
-            .bind(card.pages_count)
+            .bind(pages)
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -669,7 +677,7 @@ mod tests
         let reusable = store.reusable_results(scheduled, day, day).await.unwrap();
         assert_eq!(reusable, [("1".to_owned(), manual)].into(), "с ошибкой и за другой день не берутся");
 
-        let report = store.copy_results(scheduled, manual, &card("1")).await.unwrap();
+        let report = store.copy_results(scheduled, manual, &card("1"), 3).await.unwrap();
         assert_eq!((report.processed, report.problems, report.pages_processed), (1, 1, 3));
         let (_, results) = store.report(scheduled).await.unwrap().unwrap();
         assert_eq!(results.len(), 2);

@@ -177,7 +177,8 @@ class ReportProgress extends StatelessWidget
 ///Доля проверенного: по страницам (документы бывают и по 1, и по 1000 страниц), у старых отчетов - по документам
 double? reportProgress(CheckReport report)
 {
-  if (report.pages > 0) return report.pagesProcessed / report.pages;
+  //отчет, начатый до подсчета только проверяемых страниц и продолженный, мог насчитать больше
+  if (report.pages > 0) return (report.pagesProcessed / report.pages).clamp(0.0, 1.0);
   return report.documents == 0 ? null : report.processed / report.documents;
 }
 
@@ -213,7 +214,7 @@ class ReportStats extends StatelessWidget
           _Stat(
             icon: Icons.auto_stories_outlined,
             label: 'Страницы',
-            hint: 'Страниц в проверенных документах из всех',
+            hint: 'Проверено страниц из тех, что проверяются: у документов длиннее лимита только первая (наименование)',
             value: _progress(report.pagesProcessed, report.pages),
             compact: compact,
           ),
