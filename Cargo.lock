@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "law-summarization"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "lazy_static"
