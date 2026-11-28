@@ -78,14 +78,38 @@ class ChecksService
 
   void selectReport(int id)
   {
+    if (provider.selectedId != id) viewer.provider.noDocument();
     provider.select(id);
     _requestReport(id);
+  }
+
+  ///Документ из отчета в просмотрщике: первая проблемная страница
+  void selectDocument(DocumentChecks doc)
+  {
+    openPage(doc, doc.firstProblemPage);
   }
 
   ///Страница документа из отчета
   void openPage(DocumentChecks doc, int page)
   {
+    provider.selectDocument(doc.eoNumber);
     viewer.openDocument(doc.docId, doc.pagesCount, page);
+  }
+
+  ///Фильтр «только проблемные»: если открытый документ скрыт, открывается первый видимый
+  void setOnlyProblems(bool value)
+  {
+    provider.setOnlyProblems(value);
+    _selectVisible();
+  }
+
+  ///открытый документ пропал из списка или еще не выбран - открывается первый видимый
+  void _selectVisible()
+  {
+    final documents = provider.visibleDocuments;
+    final selected = provider.selectedDocument;
+    if (documents.isEmpty || documents.any((d) => d.eoNumber == selected)) return;
+    selectDocument(documents.first);
   }
 
   void _requestReport(int id)
@@ -103,6 +127,7 @@ class ChecksService
   {
     _reportRequested = false;
     provider.setResults(response.report, response.results);
+    if (provider.resultsLoaded) _selectVisible();
     final id = provider.selectedId;
     //выбран другой отчет или выбранный изменился, пока шел запрос
     if (id != null && (_reportDirty || id != response.report.id))

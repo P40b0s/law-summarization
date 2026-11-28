@@ -128,7 +128,7 @@ flutter run -d linux        # или: flutter build linux
 
 Сборку под Windows с Linux сделать нельзя (Flutter собирает десктоп только на целевой ОС), её делает GitHub Actions — см. [Релизы](#релизы).
 
-Клиент подключается к `http://127.0.0.1:8081`. Адрес меняется в `config.toml` в рабочей директории клиента или через переменную `APP_SERVER_URL`:
+Клиент подключается к `http://127.0.0.1:8081`. Адрес меняется в `config.toml` рядом с исполняемым файлом клиента (например `build/linux/x64/release/bundle/config.toml`), в `config.toml` рабочей директории (переопределяет, удобно для `flutter run` из `api_client`) или через переменную `APP_SERVER_URL`:
 
 ```toml
 server_url = "http://192.168.0.10:8081"

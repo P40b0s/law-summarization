@@ -4,12 +4,27 @@ import 'package:api_client/src/controls/checks/report_view.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
 import 'package:api_client/src/services.dart';
+import 'package:api_client/src/services/checks_service.dart';
 import 'package:flutter/material.dart';
 
 ///Вкладка «Проверки»: отчеты, результаты выбранного отчета, страница документа
-class ChecksTab extends StatelessWidget
+class ChecksTab extends StatefulWidget
 {
   const ChecksTab({super.key});
+  @override
+  State<ChecksTab> createState() => _ChecksTabState();
+}
+
+class _ChecksTabState extends State<ChecksTab>
+{
+  @override
+  void initState()
+  {
+    super.initState();
+    // запрос из конструктора сервиса уходит до запуска Rust и может потеряться
+    context.appServices.checksService.refreshReports();
+  }
+
   @override
   Widget build(BuildContext context)
   {
@@ -19,9 +34,28 @@ class ChecksTab extends StatelessWidget
         children: [
           const SizedBox(width: 420, child: ReportsPanel()),
           const Expanded(child: ReportView()),
-          SizedBox(width: 600, child: ImageViewer(service: context.appServices.checksService.viewer)),
+          SizedBox(width: 600, child: _DocumentPages(service: context.appServices.checksService)),
         ],
       ),
+    );
+  }
+}
+
+///Страницы документа, выбранного в отчете
+class _DocumentPages extends StatelessWidget
+{
+  final ChecksService service;
+  const _DocumentPages({required this.service});
+
+  @override
+  Widget build(BuildContext context)
+  {
+    return ListenableBuilder(
+      listenable: service.viewer.provider,
+      builder: (context, child) => service.viewer.provider.docId.isEmpty
+        ? const Center(child: Text('Выберите документ в отчете', style: TextStyle(fontSize: 16)))
+        : child!,
+      child: ImageViewer(service: service.viewer),
     );
   }
 }
@@ -59,7 +93,7 @@ class ReportsPanel extends StatelessWidget
         children: [
           ListTile(
             leading: const Icon(Icons.fact_check),
-            title: const Text('Отчеты проверок'),
+            title: const Text('Отчеты проверок', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -115,12 +149,13 @@ class _ReportTile extends StatelessWidget
     final selected = provider.selectedId == report.id;
     final active = isActive(report.status);
     return Material(
-      elevation: 2,
+      elevation: selected ? 4 : 1,
       color: selected ? scheme.secondaryContainer : scheme.surfaceContainerLow,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(4),
-        side: BorderSide(color: scheme.tertiaryFixed, width: 1),
+        borderRadius: BorderRadius.circular(8),
+        side: selected ? BorderSide(color: scheme.primary, width: 3) : BorderSide(color: scheme.outlineVariant, width: 1),
       ),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () => service.selectReport(report.id),
         child: Column(
@@ -128,10 +163,11 @@ class _ReportTile extends StatelessWidget
             ListTile(
               key: ValueKey(report.id),
               leading: reportStatusIcon(report),
-              title: Text(reportPeriod(report)),
+              title: Text(reportPeriod(report), style: const TextStyle(fontSize: 17)),
               subtitle: Text(
                 '${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}\n'
                 'Проверено ${report.processed} из ${report.documents}, проблем: ${report.problems}',
+                style: const TextStyle(fontSize: 15),
               ),
               isThreeLine: true,
               trailing: active

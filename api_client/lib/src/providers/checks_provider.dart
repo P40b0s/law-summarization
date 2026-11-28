@@ -25,6 +25,17 @@ class DocumentChecks
       results = [first],
       hasProblem = isProblem(first.status);
   DocumentChecks._(this.eoNumber, this.docId, this.complexName, this.pagesCount, this.results, this.hasProblem);
+  ///первая проблемная страница (для пустых страниц - первая пустая или нечитаемая), иначе первая
+  int get firstProblemPage
+  {
+    for (final r in results)
+    {
+      if (!isProblem(r.status)) continue;
+      if (r.pages.isNotEmpty) return r.pages.first;
+      if (r.errorPages.isNotEmpty) return r.errorPages.first;
+    }
+    return 1;
+  }
   DocumentChecks add(CheckResult result) =>
     DocumentChecks._(eoNumber, docId, complexName, pagesCount, results..add(result), hasProblem || isProblem(result.status));
 }
@@ -87,6 +98,17 @@ class ChecksProvider extends ChangeNotifier
   {
     if (_selectedId == id) return;
     _selectedId = id;
+    _selectedDocument = null;
+    notifyListeners();
+  }
+
+  String? _selectedDocument;
+  ///документ, открытый в просмотрщике страниц
+  String? get selectedDocument => _selectedDocument;
+  void selectDocument(String eoNumber)
+  {
+    if (_selectedDocument == eoNumber) return;
+    _selectedDocument = eoNumber;
     notifyListeners();
   }
 

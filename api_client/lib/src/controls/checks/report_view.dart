@@ -53,6 +53,7 @@ class ReportView extends StatelessWidget
 
   Widget _header(BuildContext context, CheckReport report, ChecksProvider provider)
   {
+    final service = context.appServices.checksService;
     final finished = report.finishedAt;
     final lines = <String>[
       '${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}. '
@@ -63,21 +64,21 @@ class ReportView extends StatelessWidget
       children: [
         ListTile(
           leading: reportStatusIcon(report),
-          title: Text('Проверка документов за ${reportPeriod(report)}'),
-          subtitle: Text(lines.join('\n')),
+          title: Text('Проверка документов за ${reportPeriod(report)}', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
+          subtitle: Text(lines.join('\n'), style: const TextStyle(fontSize: 15)),
           isThreeLine: true,
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text('Только проблемные'),
-              Switch(value: provider.onlyProblems, onChanged: provider.setOnlyProblems),
+              const Text('Только проблемные', style: TextStyle(fontSize: 15)),
+              Switch(value: provider.onlyProblems, onChanged: service.setOnlyProblems),
             ],
           ),
         ),
         if (report.error != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: Text(report.error!, style: const TextStyle(color: Colors.red)),
+            child: Text(report.error!, style: const TextStyle(color: Colors.red, fontSize: 15)),
           ),
         if (report.status == ReportStatus.running)
           LinearProgressIndicator(value: report.documents == 0 ? null : report.processed / report.documents),
@@ -113,12 +114,22 @@ class _DocumentCard extends StatelessWidget
   Widget build(BuildContext context)
   {
     final scheme = Theme.of(context).colorScheme;
+    final service = context.appServices.checksService;
+    final selected = service.provider.selectedDocument == doc.eoNumber;
     return Card(
-      elevation: 1,
-      color: scheme.surfaceContainerLow,
+      elevation: selected ? 3 : 1,
+      color: selected ? scheme.secondaryContainer : scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: selected ? BorderSide(color: scheme.primary, width: 2) : BorderSide.none,
+      ),
+      clipBehavior: Clip.antiAlias,
       margin: const EdgeInsets.symmetric(vertical: 3),
-      child: Padding(
-        padding: const EdgeInsets.all(10),
+      child: InkWell(
+        //страницы документа открываются в просмотрщике справа
+        onTap: () => service.selectDocument(doc),
+        child: Padding(
+        padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -129,8 +140,8 @@ class _DocumentCard extends StatelessWidget
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(doc.complexName, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500), maxLines: 4, overflow: TextOverflow.ellipsis),
-                      Text('${doc.eoNumber}, страниц: ${doc.pagesCount}', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12)),
+                      Text(doc.complexName, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w500), maxLines: 4, overflow: TextOverflow.ellipsis),
+                      Text('${doc.eoNumber}, страниц: ${doc.pagesCount}', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14)),
                     ],
                   ),
                 ),
@@ -140,6 +151,7 @@ class _DocumentCard extends StatelessWidget
             const SizedBox(height: 6),
             for (final result in doc.results) _ResultRow(doc: doc, result: result),
           ],
+        ),
         ),
       ),
     );
@@ -161,14 +173,14 @@ class _ResultRow extends StatelessWidget
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.smart_toy_outlined, size: 16, color: matches ? Colors.green : Colors.red),
+          Icon(Icons.smart_toy_outlined, size: 20, color: matches ? Colors.green : Colors.red),
           const SizedBox(width: 4),
           Expanded(
             child: Text(
               [
                 matches
-                  ? 'Модель по изображению страницы: совпадает, отличия ниже - ошибки распознавания'
-                  : 'Модель по изображению страницы: наименование не совпадает с карточкой',
+                  ? 'Модель: совпадает, отличия ниже - ошибки распознавания'
+                  : 'Модель: не совпадает',
                 for (final d in result.modelDifferences) 'в карточке «${d.card}», на странице «${d.page}»',
               ].join('\n'),
               style: base.copyWith(fontStyle: FontStyle.italic),
@@ -184,7 +196,7 @@ class _ResultRow extends StatelessWidget
   {
     final service = context.appServices.checksService;
     final scheme = Theme.of(context).colorScheme;
-    final base = TextStyle(color: scheme.onSurface, fontSize: 13);
+    final base = TextStyle(color: scheme.onSurface, fontSize: 15);
     final highlight = TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.bold, backgroundColor: Colors.red.withValues(alpha: 0.12));
     final similarity = result.titleSimilarity;
     return Padding(
@@ -200,7 +212,7 @@ class _ResultRow extends StatelessWidget
               children: [
                 Text(
                   similarity == null ? checkLabel(result.check) : '${checkLabel(result.check)}: совпадение ${(similarity * 100).toStringAsFixed(0)}%',
-                  style: TextStyle(fontWeight: FontWeight.w500, color: checkStatusColor(result.status)),
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: checkStatusColor(result.status)),
                 ),
                 //отличия наименования показываются отдельно, в сообщении они дублируются
                 if (result.message != null && result.differences.isEmpty && result.modelMatches == null) Text(result.message!, style: base),
@@ -223,7 +235,7 @@ class _ResultRow extends StatelessWidget
                       for (final page in result.pages)
                         ActionChip(
                           avatar: const Icon(Icons.description_outlined, size: 16),
-                          label: Text('стр. $page'),
+                          label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
                           onPressed: () => service.openPage(doc, page),
                         ),
                       for (final page in result.errorPages)
@@ -231,7 +243,7 @@ class _ResultRow extends StatelessWidget
                           message: 'Страницу не удалось скачать или прочитать',
                           child: ActionChip(
                             avatar: const Icon(Icons.broken_image_outlined, size: 16, color: Colors.purple),
-                            label: Text('стр. $page'),
+                            label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
                             onPressed: () => service.openPage(doc, page),
                           ),
                         ),

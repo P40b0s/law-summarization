@@ -120,7 +120,8 @@ fn verdict_prompt(title: &str, differences: &[TitleDifference]) -> String
     prompt.push_str("\nРаспознавание могло ошибиться. Найди наименование документа на изображении, прочитай его внимательно \
         и сравни с наименованием из карточки буква в букву. Регистр, пробелы, переносы строк, кавычки и разрядка не важны.\n\
         Ответь только JSON без пояснений. Если наименования совпадают: {\"match\": true}\n\
-        Если не совпадают: {\"match\": false, \"differences\": [{\"card\": \"фрагмент из карточки\", \"page\": \"как этот фрагмент написан на странице\"}]}");
+        Если не совпадают: {\"match\": false, \"differences\": [{\"card\": \"слово из карточки\", \"page\": \"как это слово написано на странице\"}]}\n\
+        В differences только отличающиеся слова, не больше трех слов в фрагменте, наименование целиком не переписывай.");
     prompt
 }
 
@@ -148,7 +149,48 @@ fn parse_verdict(answer: &str) -> anyhow::Result<TitleModelVerdict>
     {
         anyhow::bail!("модель ответила «не совпадает», но приведенные ею фрагменты одинаковы");
     }
-    Ok(TitleModelVerdict { matches: answer.matches, differences: answer.differences })
+    // модель часто переписывает наименование целиком: остаются только отличающиеся слова с контекстом
+    let differences = answer.differences.iter().filter_map(|d| shorten(&d.card, &d.page)).take(MODEL_DIFFERENCES).collect();
+    Ok(TitleModelVerdict { matches: answer.matches, differences })
+}
+
+/// сколько отличий модели сохранять
+const MODEL_DIFFERENCES: usize = 3;
+/// сколько совпадающих слов оставлять вокруг отличия в ответе модели
+const MODEL_CONTEXT_WORDS: usize = 2;
+
+/// Отличие из ответа модели без совпадающих слов в начале и в конце (кроме [`MODEL_CONTEXT_WORDS`] контекста),
+/// обрезанные места - `…`. Фрагменты без отличий (с точностью до регистра и знаков) - `None`
+fn shorten(card: &str, page: &str) -> Option<TitleDifference>
+{
+    fn words(text: &str) -> Vec<(&str, Vec<char>)>
+    {
+        text.split_whitespace().map(|w| (w, Normalized::new(w).chars)).collect()
+    }
+    let (card_words, page_words) = (words(card), words(page));
+    let same = |a: &(&str, Vec<char>), b: &(&str, Vec<char>)| a.1 == b.1;
+    let max = card_words.len().min(page_words.len());
+    let prefix = card_words.iter().zip(&page_words).take_while(|(a, b)| same(a, b)).count();
+    let suffix = card_words.iter().rev().zip(page_words.iter().rev()).take(max - prefix).take_while(|(a, b)| same(a, b)).count();
+    if prefix == max && card_words.len() == page_words.len()
+    {
+        return None;
+    }
+    let start = prefix.saturating_sub(MODEL_CONTEXT_WORDS);
+    let cut = |words: &[(&str, Vec<char>)]|
+    {
+        let end = (words.len() - suffix + MODEL_CONTEXT_WORDS).min(words.len());
+        let mut fragment = String::new();
+        if start > 0 { fragment.push_str("… "); }
+        for (i, (word, _)) in words[start..end].iter().enumerate()
+        {
+            if i > 0 { fragment.push(' '); }
+            fragment.push_str(word);
+        }
+        if end < words.len() { fragment.push_str(" …"); }
+        fragment
+    };
+    Some(TitleDifference { card: cut(&card_words), page: cut(&page_words) })
 }
 
 /// сколько отличий показывать в сообщении, остальные - только в `details`
@@ -542,6 +584,22 @@ mod tests
         // второе мнение выключено - модель не вызывается
         let cfg = TitleConfiguration { model_second_opinion: false, ..cfg };
         assert_eq!(run(&Page(TYPO_PAGE, Some("{\"match\": true}")), &card(DECREE), &cfg, false).await.status, CheckStatus::Warning);
+    }
+
+    #[test]
+    fn model_differences_are_shortened()
+    {
+        let d = shorten("О внесении изменений в Федеральный закон об образовании", "О внесении изменении в Федеральный закон об образовании").unwrap();
+        assert_eq!(d.card, "О внесении изменений в Федеральный …");
+        assert_eq!(d.page, "О внесении изменении в Федеральный …");
+        let d = shorten("Об утверждении порядка ведения реестра лицензий", "Об утверждении правил ведения реестра лицензий").unwrap();
+        assert_eq!((d.card.as_str(), d.page.as_str()), ("Об утверждении порядка ведения реестра …", "Об утверждении правил ведения реестра …"));
+        assert!(shorten("О ВНЕСЕНИИ изменений", "о внесении, изменений").is_none());
+        let verdict = parse_verdict(r#"{"match": false, "differences": [
+            {"card": "О порядке выдачи разрешений на строительство объектов", "page": "О порядке выдачи разрешений на снос объектов"},
+            {"card": "одинаково", "page": "Одинаково"}]}"#).unwrap();
+        assert_eq!(verdict.differences.len(), 1);
+        assert_eq!(verdict.differences[0].card, "… разрешений на строительство объектов");
     }
 
     #[test]

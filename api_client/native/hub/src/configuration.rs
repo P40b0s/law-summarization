@@ -2,7 +2,7 @@ use serde::Deserialize;
 use figment::{Figment, providers::{Env, Format, Toml}, value::Value};
 
 
-/// config.toml клиента, лежит в рабочей директории (в релизе под Windows - рядом с exe)
+/// config.toml клиента: рядом с исполняемым файлом (релиз) или в рабочей директории (`flutter run` из `api_client`)
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Configuration
@@ -20,13 +20,18 @@ impl Default for Configuration
 
 impl Configuration
 {
-    /// Читает `./config.toml`, затем переменные `APP_*` (`APP_SERVER_URL`).
+    /// Читает `config.toml` рядом с исполняемым файлом, затем `./config.toml` из рабочей директории (переопределяет),
+    /// затем переменные `APP_*` (`APP_SERVER_URL`).
     /// Вместе с конфигурацией возвращаются предупреждения о неизвестных ключах
     pub fn new() -> anyhow::Result<(Self, Vec<String>)>
     {
-        let figment = Figment::new()
-            // file_exact: Toml::file ищет и в родительских директориях - подхватывал config.toml сервера из корня репозитория
-            .merge(Toml::file_exact("config.toml"))
+        // file_exact: Toml::file ищет и в родительских директориях - подхватывал config.toml сервера из корня репозитория.
+        // file_exact на отсутствующий файл дает ошибку, поэтому подключаются только существующие
+        let exe_config = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent).map(|dir| dir.join("config.toml"));
+        let figment = exe_config.into_iter()
+            .chain(std::iter::once(std::path::PathBuf::from("config.toml")))
+            .filter(|path| path.is_file())
+            .fold(Figment::new(), |figment, path| figment.merge(Toml::file_exact(path)))
             .merge(Env::prefixed("APP_"));
         let configuration: Self = figment.extract()?;
         let mut warnings = Vec::new();
@@ -53,6 +58,13 @@ impl Configuration
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn loads_without_config_files()
+    {
+        let result = Configuration::new();
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
 
     #[test]
     fn base_url()
