@@ -3,7 +3,7 @@ mod logger;
 mod database;
 mod recognition;
 mod publication_service;
-mod configuration;
+pub mod configuration;
 mod ai_service;
 mod requisites;
 
@@ -65,13 +65,13 @@ pub struct SummarizationService
 
 impl SummarizationService
 {
-    pub fn new(config: Arc<CoreConfiguration>, model: &str) -> Self
+    pub fn new(config: Arc<CoreConfiguration>) -> Self
     {
-        let client  = ReqwestPublicationApiClient::new(config.publication_api_url.clone(), config.publication_base_url.clone());
+        let client  = ReqwestPublicationApiClient::new(config.publication.api_url.clone(), config.publication.base_url.clone());
         let publication_service = PublicationService::new(client, config.clone());
-        let ai_service = ai_service::AiService::new(model.to_owned(), config.clone());
+        let ai_service = ai_service::AiService::new(config.clone());
         let (db_sender, db_receiver) = tokio::sync::mpsc::channel(16);
-        start_database_service(db_receiver);
+        start_database_service(db_receiver, config.storage.database.clone());
         Self
         {
             publication_service,
@@ -113,12 +113,12 @@ impl SummarizationService
 
     pub async fn start_service(&self)
     {
-        let mut interval = tokio::time::interval(Duration::from_mins(self.configuration.check_period_min as u64));
+        let mut interval = tokio::time::interval(Duration::from_mins(self.configuration.processing.check_period_min));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // первый тик срабатывает сразу, пропускаем его - сразу после старта идет ретро проверка
         interval.tick().await;
         let today = chrono::Local::now().date_naive();
-        let start_date = today - Days::new(self.configuration.retro_days_period as u64);
+        let start_date = today - Days::new(self.configuration.processing.retro_days);
         info!("Проверка данных с {} по {}", start_date, today);
         self.cleanup_pages().await;
         self.check_dates(start_date, today).await;
@@ -198,7 +198,7 @@ impl SummarizationService
             self.databse_service.send(DbCommand::GetDocument { eo_number: card.eo_number.clone(), respond: db_result_sender }).await?;
             match db_result_receiver.await?
             {
-                Ok(Some(doc)) if doc.status == DocumentStatus::Failed && (doc.attempts as usize) < self.configuration.max_attempts => 
+                Ok(Some(doc)) if doc.status == DocumentStatus::Failed && (doc.attempts as usize) < self.configuration.processing.max_attempts => 
                 {
                     info!("Document {} failed {} times, retrying", doc.eo_number, doc.attempts);
                     for_processing.push(PendingDocument { card, attempts: doc.attempts });
@@ -220,10 +220,10 @@ impl SummarizationService
         let PendingDocument { card, attempts } = doc;
         // сбрасываем прогресс страниц предыдущего документа
         self.send_progress(SseMessage::PagesProgressInfo { count: card.pages_count as i32, progress: 0 });
-        let (summary, status, error) = if card.pages_count as usize > self.configuration.max_pages_count
+        let (summary, status, error) = if card.pages_count as usize > self.configuration.processing.max_pages
         {
             // лимит по страницам чтобы не упал llama по лимитам токенов
-            let message = format!("Документ содержит {} страниц, это больше лимита в {} страниц", card.pages_count, self.configuration.max_pages_count);
+            let message = format!("Документ содержит {} страниц, это больше лимита в {} страниц", card.pages_count, self.configuration.processing.max_pages);
             warn!("Document {} skipped: {}", card.eo_number, message);
             (None, DocumentStatus::Skipped, Some(message))
         }
@@ -256,7 +256,7 @@ impl SummarizationService
         let context_size = self.ai_service.context_size().await?;
         // 10% запаса на разметку чата и неточность подсчета, плюс место под инструкцию и ответ
         let context_limit = (context_size / 10 * 9).saturating_sub(SUMMARY_PROMPT_TOKENS + ai_service::SUMMARY_MAX_TOKENS as usize);
-        let budget = context_limit.min(self.configuration.summary_fragment_tokens);
+        let budget = context_limit.min(self.configuration.ai.fragment_tokens);
         // фрагмент должен вмещать хотя бы две страницы или два пересказа (каждый не больше лимита ответа),
         // иначе объединение пересказов не будет сокращать их количество
         if budget < 2 * ai_service::PAGE_MAX_TOKENS.max(ai_service::SUMMARY_MAX_TOKENS) as usize
@@ -404,13 +404,13 @@ impl SummarizationService
     async fn cleanup_pages(&self)
     {
         let (tx, rx) = oneshot::channel();
-        if self.databse_service.send(DbCommand::CleanupPages { days: self.configuration.page_cache_days, respond: tx }).await.is_err()
+        if self.databse_service.send(DbCommand::CleanupPages { days: self.configuration.storage.page_cache_days, respond: tx }).await.is_err()
         {
             return;
         }
         match rx.await
         {
-            Ok(Ok(deleted)) if deleted > 0 => info!("Удалено {} распознанных страниц старше {} дней", deleted, self.configuration.page_cache_days),
+            Ok(Ok(deleted)) if deleted > 0 => info!("Удалено {} распознанных страниц старше {} дней", deleted, self.configuration.storage.page_cache_days),
             Ok(Err(e)) => error!("Ошибка очистки распознанных страниц: {:#}", e),
             _ => (),
         }
@@ -631,7 +631,7 @@ impl SummarizationService
 mod tests
 {
     use super::*;
-    use crate::{ai_service::MessageWithContent, configuration::CoreConfiguration};
+    use crate::{ai_service::MessageWithContent, configuration::test_configuration};
     use crate::publication_service::PublicationService;
     use arc_swap::ArcSwap;
     use publication_client::ReqwestPublicationApiClient;
@@ -681,12 +681,12 @@ use utilites::Date;
     {
         crate::logger::init();
         let mock_client = ReqwestPublicationApiClient::default();
-        let config = ArcSwap::new(Arc::new(CoreConfiguration::default()));
+        let config = ArcSwap::new(Arc::new(test_configuration()));
         let service = PublicationService::new(mock_client, config.load().clone());
         let date = Date::parse("24-06-2026").unwrap();
         let result = service.search_documents(&date).await.unwrap();
         info!("Fetched {} documents for date {}", result.len(), date);
-        let ai_service = ai_service::AiService::new("qwen3.6".to_owned(), config.load().clone());
+        let ai_service = ai_service::AiService::new(config.load().clone());
         for doc in result
         {
             let mut texts = String::new();

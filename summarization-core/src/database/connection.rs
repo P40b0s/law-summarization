@@ -1,15 +1,14 @@
 use std::{path::Path, time::Duration};
 use sqlx::{sqlite::{SqliteConnectOptions, SqlitePoolOptions}, SqlitePool};
 
-pub async fn new_connection<P: AsRef<Path>>(db_name: P) -> anyhow::Result<SqlitePool>
+/// `path` - файл базы, относительный путь считается от рабочей директории. Файл создается, если его нет
+pub async fn new_connection<P: AsRef<Path>>(path: P) -> anyhow::Result<SqlitePool>
 {
-    let local_path = Path::new(&std::env::current_dir().unwrap()).join([db_name.as_ref().to_str().unwrap(), ".", "sq3"].concat());
-    if !local_path.exists()
-    {
-        std::fs::File::create(&local_path)?;
-    }
+    let path = path.as_ref();
+    tracing::info!("База данных: {}", std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).display());
     let options = SqliteConnectOptions::new()
-    .filename(local_path)
+    .filename(path)
+    .create_if_missing(true)
     .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
 
     let pool = SqlitePoolOptions::new()

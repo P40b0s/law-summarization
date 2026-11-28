@@ -2,6 +2,25 @@ use std::{collections::HashMap, str::FromStr};
 use serde::{Deserialize, Serialize};
 use utilites::Date;
 
+/// Пути эндпоинтов API, общие для сервера и клиента
+pub mod routes
+{
+    macro_rules! v1
+    {
+        ($path:literal) => { concat!("/api/v1", $path) };
+    }
+    /// POST [`PageRequest`](super::PageRequest) -> PNG страницы
+    pub const PAGES: &str = v1!("/pages");
+    /// POST [`CalendarRequest`](super::CalendarRequest) -> [`CalendarResponse`](super::CalendarResponse)
+    pub const CALENDAR: &str = v1!("/calendar");
+    /// POST [`DocumentPublicationDateRequest`](super::DocumentPublicationDateRequest) -> [`DocumentPublicationDateResponse`](super::DocumentPublicationDateResponse)
+    pub const DOCUMENTS_BY_PUBLICATION_DATE: &str = v1!("/documents/publication_date");
+    /// POST [`UpdateDocumentRequest`](super::UpdateDocumentRequest) -> [`UpdateDocumentResponse`](super::UpdateDocumentResponse)
+    pub const DOCUMENTS_UPDATE: &str = v1!("/documents/update");
+    /// GET, SSE-поток [`SseMessage`](super::SseMessage)
+    pub const EVENTS: &str = v1!("/events");
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct PageRequest
 {

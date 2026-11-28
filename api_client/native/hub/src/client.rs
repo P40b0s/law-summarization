@@ -4,12 +4,12 @@ use reqwest::{Response, header::CONTENT_TYPE};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{RetryTransientMiddleware, policies::ExponentialBackoff};
 use anyhow::Result;
+use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use rinf::RustSignal;
 use serde::{Deserialize, de::DeserializeOwned};
-use shared::{CalendarRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, SseMessage};
+use shared::{routes, CalendarRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, SseMessage};
 use tokio::{sync::watch, time::{Instant, sleep}};
-use tokio_util::{codec::{FramedRead, LinesCodec}, io::StreamReader};
 use tracing::error;
 
 use crate::{configuration::Configuration, signals::{ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
@@ -30,7 +30,6 @@ impl ApiClient
 {
     pub fn new(conf: Arc<Configuration>) -> Self
     {
-        let _ = conf;
         let (health_notifier, health_receiver) = watch::channel(Instant::now());
         Self::health_handler(health_receiver);
         // короткие повторы: при недоступном сервере пользователь должен быстро увидеть ошибку, а не ждать минутами
@@ -53,7 +52,7 @@ impl ApiClient
             .unwrap_or_default();
         Self
         {
-            url: ["http://", &conf.service_addresse, ":", conf.service_port.to_string().as_str(), "/api/v1/"].concat(),
+            url: conf.base_url(),
             client,
             sse_client,
             health_notifier
@@ -100,7 +99,7 @@ impl ApiClient
     /// Возвращает PNG страницы
     pub async fn get_page(&self, req: &PageRequest) -> Result<Vec<u8>>
     {
-        let url = [&self.url, "pages"].concat();
+        let url = [&self.url, routes::PAGES].concat();
         let body = serde_json::to_string(req)?;
         let response = self.client.post(url)
         .body(body)
@@ -119,7 +118,7 @@ impl ApiClient
 
     pub async fn get_calendar(&self, req: &CalendarRequest) -> Result<shared::CalendarResponse>
     {
-        let url = [&self.url, "calendar"].concat();
+        let url = [&self.url, routes::CALENDAR].concat();
         let body = serde_json::to_string(req)?;
         let response = self.client.post(url)
         .body(body)
@@ -131,7 +130,7 @@ impl ApiClient
 
     pub async fn update_document(&self, req: &shared::UpdateDocumentRequest) -> Result<shared::UpdateDocumentResponse>
     {
-        let url = [&self.url, "documents/update"].concat();
+        let url = [&self.url, routes::DOCUMENTS_UPDATE].concat();
         let body = serde_json::to_string(req)?;
         let response = self.client.post(url)
         .body(body)
@@ -168,7 +167,7 @@ impl ApiClient
     }
     pub async fn get_documents_by_publication_date(&self, req: &DocumentPublicationDateRequest) -> Result<DocumentPublicationDateResponse>
     {
-        let url = [&self.url, "documents/publication_date"].concat();
+        let url = [&self.url, routes::DOCUMENTS_BY_PUBLICATION_DATE].concat();
         let body = serde_json::to_string(req)?;
         let response = self.client.post(url)
         .body(body)
@@ -181,7 +180,7 @@ impl ApiClient
 
     pub async fn events_handler(&self) -> Result<()>
     {
-        let url = [&self.url, "events"].concat();
+        let url = [&self.url, routes::EVENTS].concat();
         let retry_interval = Duration::from_secs(5); 
         loop 
         {
@@ -241,65 +240,19 @@ impl ApiClient
 
     async fn process_sse_stream(&self, response: Response) -> Result<()> 
     {
-        let byte_stream = response.bytes_stream().map(|item| 
+        // разбор протокола (data/event/id, многострочные data, комментарии keep-alive) делает eventsource-stream
+        let mut events = response.bytes_stream().eventsource();
+        while let Some(event) = events.next().await 
         {
-            item.map_err(std::io::Error::other)
-        });
-        let async_reader = StreamReader::new(byte_stream);
-        let mut lines_stream = FramedRead::new(async_reader, LinesCodec::new());
-
-        let mut current_event = String::new();
-        let mut current_data = String::new();
-        let mut current_id = String::new();
-
-        while let Some(line_result) = lines_stream.next().await 
-        {
-            let line = line_result?;
-            let trimmed = line.trim();
-
-            if trimmed.is_empty() 
+            let event = event?;
+            if event.data.is_empty()
             {
-                // Пустая строка — событие завершено, выводим данные
-                if !current_data.is_empty() 
-                {
-                    if let Ok(msg) = serde_json::from_str::<SseMessage>(&current_data)
-                    {
-                        self.process_sse_message(msg).await;
-                    }
-                    else 
-                    {
-                        error!("Ошибка парсинга JSON сообщения от сервера {}", current_data);    
-                    }
-                    current_event.clear();
-                    current_data.clear();
-                    current_id.clear();
-                }
                 continue;
             }
-
-            if let Some((field, value)) = trimmed.split_once(':') 
+            match serde_json::from_str::<SseMessage>(&event.data)
             {
-                let value = value.trim();
-                match field {
-                    "data" => {
-                        if !current_data.is_empty() 
-                        {
-                            current_data.push('\n');
-                        }
-                        current_data.push_str(value);
-                    }
-                    "event" => 
-                    {
-                        current_event.clear();
-                        current_event.push_str(value);
-                    }
-                    "id" => 
-                    {
-                        current_id.clear();
-                        current_id.push_str(value);
-                    }
-                    _ => {} // Игнорируем retry и комментарии
-                }
+                Ok(msg) => self.process_sse_message(msg).await,
+                Err(e) => error!("Ошибка парсинга JSON сообщения от сервера: {e}: {}", event.data),
             }
         }
         Ok(())

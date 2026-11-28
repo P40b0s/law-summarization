@@ -23,7 +23,7 @@ impl<T: PublicationApiClient> PublicationService<T>
     }
     pub fn create_reqwest_service(configuration: Arc<CoreConfiguration>) -> PublicationService<ReqwestPublicationApiClient> 
     {
-        let client = ReqwestPublicationApiClient::new(configuration.publication_api_url.clone(), configuration.publication_base_url.clone());
+        let client = ReqwestPublicationApiClient::new(configuration.publication.api_url.clone(), configuration.publication.base_url.clone());
         PublicationService::new(client, configuration)
     }
 
@@ -41,7 +41,7 @@ impl<T: PublicationApiClient> PublicationService<T>
     pub async fn search_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
-        for signatory in &self.configuration.document_signatories
+        for signatory in &self.configuration.publication.signatories
         {
             let docs = self.client.search_documents(date, &signatory.id().to_owned(), None).await.unwrap_or_else(|e| {
                 tracing::error!("Failed to search documents for date {} and signatory {}: {}", date, signatory.id(), e);
@@ -65,7 +65,7 @@ impl<T: PublicationApiClient> PublicationService<T>
 mod tests
 {
     use super::*;
-    use crate::configuration::CoreConfiguration;
+    use crate::configuration::test_configuration;
     use crate::publication_service::PublicationService;
     use arc_swap::ArcSwap;
 use publication_client::ReqwestPublicationApiClient;
@@ -78,7 +78,7 @@ use tracing::info;
     {
         crate::logger::init();
         let mock_client = ReqwestPublicationApiClient::default();
-        let config = ArcSwap::new(Arc::new(CoreConfiguration::default()));
+        let config = ArcSwap::new(Arc::new(test_configuration()));
         let service = PublicationService::new(mock_client, config.load().clone());
         let date = Date::parse("22-05-2026").unwrap();
         let result = service.search_documents(&date).await.unwrap();
@@ -91,7 +91,7 @@ use tracing::info;
     {
         crate::logger::init();
         let mock_client = ReqwestPublicationApiClient::default();
-        let config = ArcSwap::new(Arc::new(CoreConfiguration::default()));
+        let config = ArcSwap::new(Arc::new(test_configuration()));
         let service = PublicationService::new(mock_client, config.load().clone());
         let date = Date::parse("22-05-2026").unwrap();
         let result = service.search_documents(&date).await.unwrap();

@@ -6,45 +6,18 @@ use tower_http::trace::{DefaultMakeSpan, TraceLayer};
 use crate::{AppState, error::AppError};
 
 pub fn router(app_state: Arc<AppState>) -> Router
-{   
-    //let static_router = super::static_router(Arc::clone(&app_state));
-    let app_router = super::app_router(Arc::clone(&app_state));
-    Router::new()      
-        // .route(&with_api_version(ApiVersion::V1, "/sse"), get(crate::services::sse_handler))
-        .with_state(app_state.clone())
-        .layer(super::layers::cors_layer(app_state.clone()))
+{
+    // CORS не нужен: клиент нативный, браузеры к API не обращаются
+    super::app_router(app_state)
+        .fallback(handler_404)
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::default().include_headers(true)),
         )
-        .merge(app_router)
-        .fallback(handler_404)
-        //.merge(static_router)
 }
 
 
 async fn handler_404() -> impl IntoResponse 
 {
     AppError::PathNotFound
-}
-
-
-pub fn with_api_version(version: ApiVersion, path: &'static str) -> String
-{
-    [version.as_ref(), path].concat()
-}
-/// /api_v{version number}
-pub enum ApiVersion 
-{
-    V1
-}
-impl AsRef<str> for ApiVersion
-{
-    fn as_ref(&self) -> &str 
-    {
-        match self 
-        {
-            ApiVersion::V1 => "/api/v1",
-        }
-    }
 }

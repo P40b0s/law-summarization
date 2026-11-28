@@ -1,6 +1,7 @@
 import 'package:api_client/src/bindings/bindings.dart';
 import 'package:api_client/src/providers/error_provider.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 // ─── Styling helpers ─────────────────────────────────────────────────────────
@@ -59,35 +60,42 @@ _SeverityStyle _styleFor(
 
 // ─── ToastOverlay ────────────────────────────────────────────────────────────
 
-/// Wraps the app and shows animated toasts for every new [ErrorProvider]
-/// entry. Place it ABOVE the Navigator (via `MaterialApp.builder`) so
-/// toasts float over the whole app:
+/// Toasts in the style of Sonner: compact cards stacked in the bottom-right
+/// corner. Hovering fans the stack out and pauses the timers; a swipe to the
+/// right dismisses a toast. Place it above the Navigator:
 ///
 /// ```dart
-/// MaterialApp(
-///   builder: (context, child) => ToastOverlay(child: child!),
-///   home: ...,
-/// )
+/// MaterialApp(builder: (context, child) => ToastOverlay(child: child!))
 /// ```
 class ToastOverlay extends StatefulWidget {
-  const ToastOverlay({
-    super.key,
-    required this.child,
-    this.toastDuration = const Duration(seconds: 4),
-    this.maxVisible = 4,
-  });
+  const ToastOverlay({super.key, required this.child, this.maxVisible = 3, this.width = 380});
   final Widget child;
-  final Duration toastDuration;
+  /// Cards shown at once; older ones leave as new ones arrive.
   final int maxVisible;
+  final double width;
 
   @override
   State<ToastOverlay> createState() => _ToastOverlayState();
 }
 
+const _gap = 10.0;
+const _peek = 12.0;
+const _edge = 20.0;
+
+Duration _durationFor(ErrorSeverity s) => switch (s) {
+      ErrorSeverity.error => const Duration(seconds: 8),
+      ErrorSeverity.warning => const Duration(seconds: 6),
+      _ => const Duration(seconds: 4),
+    };
+
 class _ToastOverlayState extends State<ToastOverlay> {
   late ErrorProvider _provider;
-  final List<_ToastInstance> _toasts = [];
+  /// Oldest first, so the newest paints on top.
+  final List<ErrorEntry> _toasts = [];
+  final Set<String> _leaving = {};
+  final Map<String, double> _heights = {};
   int _seenLength = 0;
+  bool _expanded = false;
 
   @override
   void didChangeDependencies() {
@@ -106,260 +114,316 @@ class _ToastOverlayState extends State<ToastOverlay> {
   void _onChange() {
     if (!mounted) return;
     final history = _provider.history;
-    if (history.length == _seenLength) return;
-    if (history.length < _seenLength) {
+    if (history.length <= _seenLength) {
       _seenLength = history.length; // e.g. after clearHistory()
       return;
     }
-    final newEntries = history.take(history.length - _seenLength).toList();
+    final fresh = history.take(history.length - _seenLength).toList().reversed;
     _seenLength = history.length;
-    for (final entry in newEntries) {
-      _addToast(entry);
-    }
-  }
-
-  void _addToast(ErrorEntry entry) {
     setState(() {
-      _toasts.add(_ToastInstance(entry: entry, duration: widget.toastDuration));
-      // Cap the number of simultaneously visible toasts.
-      while (_toasts.length > widget.maxVisible) {
-        _toasts.removeAt(0);
+      _toasts.addAll(fresh);
+      // Oldest ones beyond the limit fade out rather than vanish.
+      final active = _toasts.where((t) => !_leaving.contains(t.id)).toList();
+      for (final t in active.take((active.length - widget.maxVisible).clamp(0, active.length))) {
+        _leaving.add(t.id);
       }
     });
   }
 
-  void _removeToast(String id) {
+  void _remove(String id) {
     if (!mounted) return;
     setState(() {
-      _toasts.removeWhere((t) => t.entry.id == id);
+      _toasts.removeWhere((t) => t.id == id);
+      _leaving.remove(id);
+      _heights.remove(id);
+      if (_toasts.isEmpty) _expanded = false;
     });
+  }
+
+  void _measured(String id, double height) {
+    if (_heights[id] == height) return;
+    setState(() => _heights[id] = height);
   }
 
   @override
   Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final width = (screen.width - 2 * _edge).clamp(0.0, widget.width);
+    // Newest first for layout.
+    final ordered = _toasts.reversed.toList();
+    final front = ordered.isEmpty ? 0.0 : _heights[ordered.first.id] ?? 64;
+
+    final bottoms = <String, double>{};
+    var offset = 0.0;
+    for (final (i, t) in ordered.indexed) {
+      bottoms[t.id] = _expanded ? offset : i * _peek;
+      offset += (_heights[t.id] ?? 64) + _gap;
+    }
+    final stackHeight = ordered.isEmpty
+        ? 0.0
+        : _expanded
+            ? offset - _gap
+            : front + (ordered.length - 1).clamp(0, 2) * _peek;
+
     return Stack(
       children: [
         widget.child,
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          child: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final t in _toasts)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Align(
-                        alignment: Alignment.topCenter,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 1020),
-                          child: _ToastCard(
-                            instance: t,
-                            onDismissed: () => _removeToast(t.entry.id),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
+        if (_toasts.isNotEmpty)
+          Positioned(
+            right: _edge,
+            bottom: _edge,
+            width: width,
+            child: MouseRegion(
+              onEnter: (_) => setState(() => _expanded = true),
+              onExit: (_) => setState(() => _expanded = false),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 250),
+                curve: Curves.easeOutCubic,
+                height: stackHeight,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    for (final t in _toasts)
+                      _positioned(t, ordered.indexOf(t), bottoms[t.id]!, front),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
       ],
+    );
+  }
+
+  Widget _positioned(ErrorEntry entry, int depth, double bottom, double frontHeight) {
+    final behind = !_expanded && depth > 0;
+    return AnimatedPositioned(
+      key: ValueKey(entry.id),
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOutCubic,
+      left: 0,
+      right: 0,
+      bottom: bottom,
+      child: AnimatedScale(
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.bottomCenter,
+        scale: behind ? 1 - 0.05 * depth : 1,
+        child: AnimatedOpacity(
+          duration: const Duration(milliseconds: 250),
+          opacity: behind && depth > 2 ? 0 : 1,
+          child: _ToastCard(
+            entry: entry,
+            leaving: _leaving.contains(entry.id),
+            paused: _expanded,
+            collapsedBehind: behind,
+            collapsedHeight: frontHeight,
+            onMeasured: (h) => _measured(entry.id, h),
+            onDismiss: () => setState(() => _leaving.add(entry.id)),
+            onGone: () => _remove(entry.id),
+          ),
+        ),
+      ),
     );
   }
 }
 
-class _ToastInstance {
-  _ToastInstance({required this.entry, required this.duration});
-  final ErrorEntry entry;
-  final Duration duration;
-}
-
 class _ToastCard extends StatefulWidget {
-  const _ToastCard({required this.instance, required this.onDismissed});
-  final _ToastInstance instance;
-  final VoidCallback onDismissed;
+  const _ToastCard({
+    required this.entry,
+    required this.leaving,
+    required this.paused,
+    required this.collapsedBehind,
+    required this.collapsedHeight,
+    required this.onMeasured,
+    required this.onDismiss,
+    required this.onGone,
+  });
+  final ErrorEntry entry;
+  /// Play the exit animation, then call [onGone].
+  final bool leaving;
+  /// The stack is hovered: timers wait.
+  final bool paused;
+  /// Behind the front card in the collapsed stack: only its edge shows.
+  final bool collapsedBehind;
+  final double collapsedHeight;
+  final ValueChanged<double> onMeasured;
+  final VoidCallback onDismiss;
+  final VoidCallback onGone;
 
   @override
   State<_ToastCard> createState() => _ToastCardState();
 }
 
-class _ToastCardState extends State<_ToastCard>
-    with TickerProviderStateMixin {
-  late final AnimationController _entry;
-  late final AnimationController _progress;
-  late final Animation<double> _fade;
-  late final Animation<Offset> _slide;
-  bool _dismissing = false;
+class _ToastCardState extends State<_ToastCard> with TickerProviderStateMixin {
+  late final AnimationController _life = AnimationController(vsync: this, duration: _durationFor(widget.entry.severity));
+  late final AnimationController _presence = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 380),
+    reverseDuration: const Duration(milliseconds: 220),
+  );
+  final GlobalKey _contentKey = GlobalKey();
+  double _drag = 0;
+  bool _hovered = false;
 
   @override
   void initState() {
     super.initState();
-    _entry = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 280),
-      reverseDuration: const Duration(milliseconds: 200),
-    );
-    _fade = CurvedAnimation(parent: _entry, curve: Curves.easeOut);
-    _slide = Tween<Offset>(
-      begin: const Offset(0, -0.45),
-      end: Offset.zero,
-    ).animate(
-      CurvedAnimation(parent: _entry, curve: Curves.easeOutCubic),
-    );
-
-    _progress = AnimationController(
-      vsync: this,
-      duration: widget.instance.duration,
-    )
-      ..forward()
-      ..addStatusListener(_onProgress);
-
-    _entry.forward();
-  }
-
-  void _onProgress(AnimationStatus s) {
-    if (s == AnimationStatus.completed && !_dismissing && mounted) {
-      _dismiss();
-    }
-  }
-
-  void _dismiss() {
-    if (_dismissing || !mounted) return;
-    _dismissing = true;
-    _progress.stop();
-    _entry.reverse().then((_) {
-      if (mounted) widget.onDismissed();
+    _life.addStatusListener((s) {
+      if (s == AnimationStatus.completed) widget.onDismiss();
     });
+    _presence.forward();
+    if (!widget.paused) _life.forward();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+  }
+
+  @override
+  void didUpdateWidget(covariant _ToastCard old) {
+    super.didUpdateWidget(old);
+    if (widget.leaving && !old.leaving) {
+      _life.stop();
+      _presence.reverse().then((_) {
+        if (mounted) widget.onGone();
+      });
+    } else if (!widget.leaving && widget.paused != old.paused) {
+      widget.paused ? _life.stop() : _life.forward();
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+  }
+
+  void _measure() {
+    if (!mounted) return;
+    final box = _contentKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box != null && box.hasSize) widget.onMeasured(box.size.height);
   }
 
   @override
   void dispose() {
-    _progress.removeStatusListener(_onProgress);
-    _entry.dispose();
-    _progress.dispose();
+    _life.dispose();
+    _presence.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final brightness = Theme.of(context).brightness;
-    final style =
-        _styleFor(widget.instance.entry.severity, scheme, brightness);
-    final entry = widget.instance.entry;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final style = _styleFor(widget.entry.severity, scheme, theme.brightness);
+    final entry = widget.entry;
 
-    return SlideTransition(
-      position: _slide,
-      child: FadeTransition(
-        opacity: _fade,
-        child: Container(
-          decoration: BoxDecoration(
-            color: style.background,
-            borderRadius: BorderRadius.circular(14),
-            border: Border(left: BorderSide(color: style.accent, width: 4)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.18),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+    final card = DecoratedBox(
+      key: _contentKey,
+      decoration: BoxDecoration(
+        color: dark ? scheme.surfaceContainerHigh : scheme.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: scheme.outlineVariant.withValues(alpha: dark ? 0.5 : 0.7)),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.35 : 0.10), blurRadius: 24, offset: const Offset(0, 8)),
+          BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.2 : 0.05), blurRadius: 3, offset: const Offset(0, 1)),
+        ],
+      ),
+      child: AnimatedOpacity(
+        // Cards behind the front one show only their edge.
+        duration: const Duration(milliseconds: 200),
+        opacity: widget.collapsedBehind ? 0 : 1,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 4, 8),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(style.icon, color: style.accent, size: 22),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (entry.title != null) ...[
-                            Text(
-                              entry.title!,
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14,
-                                color: style.accent,
-                                height: 1.2,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                          ],
-                          Text(
-                            entry.message,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              height: 1.3,
-                              color: scheme.onSurface.withValues(alpha: 0.85),
-                            ),
-                          ),
-                          if (entry.actionLabel != null)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: TextButton(
-                                onPressed: () {
-                                  entry.onAction?.call();
-                                  _dismiss();
-                                },
-                                style: TextButton.styleFrom(
-                                  foregroundColor: style.accent,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                  ),
-                                  minimumSize: const Size(0, 28),
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  textStyle: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                child: Text(entry.actionLabel!),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.close, size: 18),
-                      color: scheme.onSurface.withValues(alpha: 0.4),
-                      onPressed: _dismiss,
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 32,
-                        minHeight: 32,
-                      ),
-                    ),
-                  ],
-                ),
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(color: style.accent.withValues(alpha: 0.14), shape: BoxShape.circle),
+                child: Icon(style.icon, color: style.accent, size: 17),
               ),
-              AnimatedBuilder(
-                animation: _progress,
-                builder: (_, _) => LinearProgressIndicator(
-                  value: _progress.value,
-                  minHeight: 2,
-                  backgroundColor: Colors.transparent,
-                  valueColor: AlwaysStoppedAnimation(
-                    style.accent.withValues(alpha: 0.7),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (entry.title != null) ...[
+                        Text(entry.title!, style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 2),
+                      ],
+                      Text(
+                        entry.message,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          height: 1.35,
+                          color: entry.title == null ? scheme.onSurface : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      if (entry.actionLabel != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: FilledButton.tonal(
+                            onPressed: () {
+                              entry.onAction?.call();
+                              widget.onDismiss();
+                            },
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                            ),
+                            child: Text(entry.actionLabel!),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ),
+              AnimatedOpacity(
+                duration: const Duration(milliseconds: 150),
+                opacity: _hovered ? 1 : 0,
+                child: IconButton(
+                  icon: const Icon(Icons.close, size: 16),
+                  color: scheme.onSurfaceVariant,
+                  onPressed: widget.onDismiss,
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  padding: EdgeInsets.zero,
+                ),
+              ),
             ],
           ),
+        ),
+      ),
+    );
+
+    // Behind the front card: as tall as the front one, content hidden.
+    final sized = widget.collapsedBehind
+        ? SizedBox(height: widget.collapsedHeight, child: ClipRect(child: OverflowBox(alignment: Alignment.topCenter, minHeight: 0, maxHeight: double.infinity, child: card)))
+        : card;
+
+    final enter = CurvedAnimation(parent: _presence, curve: Curves.easeOutBack, reverseCurve: Curves.easeInCubic);
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onHorizontalDragUpdate: (d) => setState(() => _drag = (_drag + d.delta.dx).clamp(-20.0, double.infinity)),
+        onHorizontalDragEnd: (d) {
+          if (_drag > 90 || d.velocity.pixelsPerSecond.dx > 700) {
+            widget.onDismiss();
+          } else {
+            setState(() => _drag = 0);
+          }
+        },
+        child: AnimatedBuilder(
+          animation: enter,
+          builder: (context, child) {
+            final t = enter.value;
+            // In from below; out to the right, following a swipe.
+            final dy = _presence.status == AnimationStatus.reverse ? 0.0 : (1 - t) * 24;
+            final dx = _presence.status == AnimationStatus.reverse ? _drag + (1 - t) * 60 : _drag;
+            return Opacity(
+              opacity: (t.clamp(0.0, 1.0) * (1 - (_drag / 250).clamp(0.0, 0.8))),
+              child: Transform.translate(offset: Offset(dx, dy), child: child),
+            );
+          },
+          child: sized,
         ),
       ),
     );
@@ -368,146 +432,192 @@ class _ToastCardState extends State<_ToastCard>
 
 // ─── RecentErrorsPanel ───────────────────────────────────────────────────────
 
-/// Bottom sheet listing [ErrorProvider.history]. Open via
-/// [RecentErrorsPanel.show].
-class RecentErrorsPanel extends StatelessWidget {
+/// Side panel listing [ErrorProvider.history], styled like the toasts.
+/// Open via [RecentErrorsPanel.show].
+class RecentErrorsPanel extends StatefulWidget {
   const RecentErrorsPanel({super.key});
 
   static Future<void> show(BuildContext context) {
-    return showModalBottomSheet(
+    return showGeneralDialog(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const RecentErrorsPanel(),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return DraggableScrollableSheet(
-      initialChildSize: 0.6,
-      minChildSize: 0.3,
-      maxChildSize: 0.95,
-      expand: true,
-      builder: (context, scrollController) {
-        return Container(
-          decoration: BoxDecoration(
-            color: scheme.surface,
-            borderRadius:
-                const BorderRadius.vertical(top: Radius.circular(24)),
-          ),
-          child: Consumer<ErrorProvider>(
-            builder: (context, provider, _) {
-              final entries = provider.history;
-              return Column(
-                children: [
-                  const SizedBox(height: 10),
-                  Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: scheme.onSurface.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 8, 8),
-                    child: Row(
-                      children: [
-                        Icon(Icons.history, color: scheme.primary, size: 22),
-                        const SizedBox(width: 100),
-                        Text(
-                          'Ошибки',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                        const SizedBox(width: 8),
-                        if (entries.isNotEmpty)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: scheme.primaryContainer,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              '${entries.length}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: scheme.onPrimaryContainer,
-                              ),
-                            ),
-                          ),
-                        const Spacer(),
-                        if (entries.isNotEmpty)
-                          TextButton.icon(
-                            onPressed: provider.clearHistory,
-                            icon: const Icon(Icons.delete_sweep, size: 18),
-                            label: const Text('Очистить'),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1),
-                  Expanded(
-                    child: entries.isEmpty
-                        ? const _EmptyHistory()
-                        : ListView.separated(
-                            controller: scrollController,
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            itemCount: entries.length,
-                            separatorBuilder: (_, _) =>
-                                const Divider(height: 1, indent: 64),
-                            itemBuilder: (_, i) =>
-                                _ErrorTile(entry: entries[i]),
-                          ),
-                  ),
-                ],
-              );
-            },
+      barrierDismissible: true,
+      barrierLabel: 'Закрыть',
+      barrierColor: Colors.black.withValues(alpha: 0.25),
+      transitionDuration: const Duration(milliseconds: 280),
+      pageBuilder: (_, _, _) => const RecentErrorsPanel(),
+      transitionBuilder: (context, animation, _, child) {
+        final curved = CurvedAnimation(parent: animation, curve: Curves.easeOutCubic, reverseCurve: Curves.easeInCubic);
+        return FadeTransition(
+          opacity: curved,
+          child: SlideTransition(
+            position: Tween(begin: const Offset(0.08, 0), end: Offset.zero).animate(curved),
+            child: child,
           ),
         );
       },
     );
   }
+
+  @override
+  State<RecentErrorsPanel> createState() => _RecentErrorsPanelState();
 }
 
-class _EmptyHistory extends StatelessWidget {
-  const _EmptyHistory();
+class _RecentErrorsPanelState extends State<RecentErrorsPanel> {
+  /// null shows every severity.
+  ErrorSeverity? _filter;
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final screen = MediaQuery.sizeOf(context);
+
+    return Align(
+      alignment: Alignment.topRight,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Material(
+          color: dark ? scheme.surfaceContainer : scheme.surfaceContainerLow,
+          elevation: 12,
+          shadowColor: Colors.black.withValues(alpha: 0.4),
+          borderRadius: BorderRadius.circular(16),
+          clipBehavior: Clip.antiAlias,
+          child: SizedBox(
+            width: (screen.width - 24).clamp(0.0, 440.0),
+            height: screen.height - 24,
+            child: Consumer<ErrorProvider>(
+              builder: (context, provider, _) {
+                final all = provider.history;
+                final entries = _filter == null ? all : all.where((e) => e.severity == _filter).toList();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _header(context, provider, all.length),
+                    if (all.isNotEmpty) _filters(context, all),
+                    Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.5)),
+                    Expanded(
+                      child: entries.isEmpty
+                          ? _EmptyHistory(filtered: all.isNotEmpty)
+                          : ListView.separated(
+                              padding: const EdgeInsets.all(12),
+                              itemCount: entries.length,
+                              separatorBuilder: (_, _) => const SizedBox(height: 8),
+                              itemBuilder: (_, i) => _NoticeTile(entry: entries[i]),
+                            ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _header(BuildContext context, ErrorProvider provider, int count) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 14, 8, 10),
+      child: Row(
+        children: [
+          Text('Уведомления', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+          if (count > 0) ...[
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+              decoration: BoxDecoration(color: scheme.primary.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(10)),
+              child: Text('$count', style: theme.textTheme.labelSmall?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700)),
+            ),
+          ],
+          const Spacer(),
+          if (count > 0)
+            TextButton(
+              onPressed: provider.clearHistory,
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact, foregroundColor: scheme.onSurfaceVariant),
+              child: Text('Очистить'),
+            ),
+          IconButton(
+            tooltip: 'Закрыть',
+            icon: const Icon(Icons.close, size: 20),
+            color: scheme.onSurfaceVariant,
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _filters(BuildContext context, List<ErrorEntry> all) {
     final scheme = Theme.of(context).colorScheme;
+    final brightness = Theme.of(context).brightness;
+    final counts = <ErrorSeverity, int>{};
+    for (final e in all) {
+      counts[e.severity] = (counts[e.severity] ?? 0) + 1;
+    }
+    Widget chip(ErrorSeverity? severity, String label) {
+      final count = severity == null ? all.length : counts[severity] ?? 0;
+      final accent = severity == null ? scheme.primary : _styleFor(severity, scheme, brightness).accent;
+      final selected = _filter == severity;
+      return ChoiceChip(
+        label: Text('$label $count'),
+        selected: selected,
+        showCheckmark: false,
+        visualDensity: VisualDensity.compact,
+        avatar: severity == null ? null : Icon(_styleFor(severity, scheme, brightness).icon, size: 16, color: accent),
+        selectedColor: accent.withValues(alpha: 0.16),
+        side: BorderSide(color: selected ? accent.withValues(alpha: 0.5) : scheme.outlineVariant.withValues(alpha: 0.6)),
+        onSelected: (_) => setState(() => _filter = severity),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          chip(null, 'Все'),
+          for (final (severity, label) in [
+            (ErrorSeverity.error, 'Ошибки'),
+            (ErrorSeverity.warning, 'Предупреждения'),
+            (ErrorSeverity.info, 'Инфо'),
+            (ErrorSeverity.success, 'Успех'),
+          ])
+            if ((counts[severity] ?? 0) > 0) chip(severity, label),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyHistory extends StatelessWidget {
+  const _EmptyHistory({required this.filtered});
+  /// History has entries, just none of the selected kind.
+  final bool filtered;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            width: 80,
-            height: 80,
-            decoration: const BoxDecoration(
-              color: Color(0xFFE6F4EA),
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.check_rounded,
-              size: 40,
-              color: Color(0xFF1E8E3E),
-            ),
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(color: scheme.primary.withValues(alpha: 0.10), shape: BoxShape.circle),
+            child: Icon(filtered ? Icons.filter_alt_off_outlined : Icons.notifications_none_rounded, size: 30, color: scheme.primary),
           ),
-          const SizedBox(height: 16),
-          Text(
-            'Нет ошибок',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
+          const SizedBox(height: 14),
+          Text(filtered ? 'Ничего не найдено' : 'Пока тихо', style: theme.textTheme.titleSmall),
           const SizedBox(height: 4),
           Text(
-            "Ошибки очищены",
-            style:
-                TextStyle(color: scheme.onSurface.withValues(alpha: 0.6)),
+            filtered ? 'Уведомлений этого типа нет' : 'Здесь появятся уведомления и ошибки',
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
           ),
         ],
       ),
@@ -515,51 +625,127 @@ class _EmptyHistory extends StatelessWidget {
   }
 }
 
-class _ErrorTile extends StatelessWidget {
-  const _ErrorTile({required this.entry});
+class _NoticeTile extends StatefulWidget {
+  const _NoticeTile({required this.entry});
   final ErrorEntry entry;
 
-  String _formatTime(DateTime t) {
+  @override
+  State<_NoticeTile> createState() => _NoticeTileState();
+}
+
+class _NoticeTileState extends State<_NoticeTile> {
+  bool _hovered = false;
+  bool _copied = false;
+
+  String _ago(DateTime t) {
     final d = DateTime.now().difference(t);
-    if (d.inSeconds < 60) return '${d.inSeconds}с назад';
-    if (d.inMinutes < 60) return '${d.inMinutes}м назад';
-    if (d.inHours < 24) return '${d.inHours}ч назад';
-    return '${d.inDays}д назад';
+    if (d.inSeconds < 60) return 'только что';
+    if (d.inMinutes < 60) return '${d.inMinutes} мин назад';
+    if (d.inHours < 24) return '${d.inHours} ч назад';
+    return '${d.inDays} д назад';
+  }
+
+  String _clock(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')}';
+
+  Future<void> _copy() async {
+    final e = widget.entry;
+    await Clipboard.setData(ClipboardData(text: [?e.title, e.message].join('\n')));
+    if (!mounted) return;
+    setState(() => _copied = true);
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    if (mounted) setState(() => _copied = false);
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final brightness = Theme.of(context).brightness;
-    final style = _styleFor(entry.severity, scheme, brightness);
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final entry = widget.entry;
+    final style = _styleFor(entry.severity, scheme, theme.brightness);
 
-    return ListTile(
-      leading: CircleAvatar(
-        backgroundColor: style.background,
-        child: Icon(style.icon, color: style.accent, size: 20),
-      ),
-      title: Text(
-        entry.title ?? entry.message,
-        maxLines: 4,
-        style: const TextStyle(fontWeight: FontWeight.w600),
-      ),
-      subtitle: entry.title == null
-          ? null
-          : Text(
-              entry.message,
-              maxLines: 4,
-              overflow: TextOverflow.visible,
-            ),
-      trailing: Text(
-        _formatTime(entry.timestamp),
-        style: TextStyle(
-          fontSize: 12,
-          color: scheme.onSurface.withValues(alpha: 0.5),
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        decoration: BoxDecoration(
+          color: dark ? scheme.surfaceContainerHigh : scheme.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: _hovered ? style.accent.withValues(alpha: 0.45) : scheme.outlineVariant.withValues(alpha: dark ? 0.5 : 0.7),
+          ),
+          boxShadow: [
+            BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.2 : 0.04), blurRadius: 3, offset: const Offset(0, 1)),
+          ],
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(color: style.accent.withValues(alpha: 0.14), shape: BoxShape.circle),
+                child: Icon(style.icon, color: style.accent, size: 17),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (entry.title != null) ...[
+                        Text(entry.title!, style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 2),
+                      ],
+                      SelectableText(
+                        entry.message,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          height: 1.35,
+                          color: entry.title == null ? scheme.onSurface : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Tooltip(
+                        message: _clock(entry.timestamp),
+                        child: Text(_ago(entry.timestamp), style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant)),
+                      ),
+                      if (entry.actionLabel != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: FilledButton.tonal(
+                            onPressed: entry.onAction,
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                            ),
+                            child: Text(entry.actionLabel!),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              AnimatedOpacity(
+                duration: const Duration(milliseconds: 150),
+                opacity: _hovered || _copied ? 1 : 0,
+                child: IconButton(
+                  tooltip: _copied ? 'Скопировано' : 'Копировать',
+                  icon: Icon(_copied ? Icons.check : Icons.copy_rounded, size: 16),
+                  color: _copied ? style.accent : scheme.onSurfaceVariant,
+                  onPressed: _copy,
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  padding: EdgeInsets.zero,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
-      onTap: () {
-        entry.onAction?.call();
-      },
     );
   }
 }

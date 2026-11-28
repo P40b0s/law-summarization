@@ -27,7 +27,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
-  if (!window.Create(L"api_client", origin, size)) {
+  // Window title (escaped: MSVC reads sources as ANSI without /utf-8).
+  if (!window.Create(L"\u0421\u0435\u0440\u0432\u0438\u0441 \u0441\u0443\u043C\u043C\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

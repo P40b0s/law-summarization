@@ -88,15 +88,15 @@ pub struct AiService {
 
 impl AiService {
     /// Создать новый сервис
-    pub fn new(model: String, configuration: Arc<CoreConfiguration>) -> Self {
+    pub fn new(configuration: Arc<CoreConfiguration>) -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(configuration.ai_request_timeout_sec))
+            .timeout(Duration::from_secs(configuration.ai.request_timeout_sec))
             .build()
             .expect("Failed to build AI http client");
         Self {
             client,
-            model,
+            model: configuration.ai.model.clone(),
             configuration,
         }
     }
@@ -161,7 +161,7 @@ impl AiService {
             messages,
             temperature: temperature.or(Some(0.0)),
             max_tokens: Some(SUMMARY_MAX_TOKENS),
-            repeat_penalty: self.configuration.summary_repeat_penalty,
+            repeat_penalty: self.configuration.ai.summary_repeat_penalty,
         };
         let completion = self.send(&request).await?;
         if completion.truncated
@@ -186,7 +186,7 @@ impl AiService {
 
     async fn send(&self, request: &ChatCompletionRequest) -> Result<Completion>
     {
-        let url = format!("{}/v1/chat/completions", self.configuration.ai_service_url);
+        let url = format!("{}/v1/chat/completions", self.configuration.ai.url);
         let response = self.client
             .post(&url)
             .json(request)
@@ -232,7 +232,7 @@ impl AiService {
         &self,
     ) -> Result<SlotsStatus> {
 
-        let url = format!("{}/slots", self.configuration.ai_service_url);
+        let url = format!("{}/slots", self.configuration.ai.url);
         let mut response: Vec<SlotsStatus> = self.client
             .get(&url)
             .timeout(Duration::from_secs(5))

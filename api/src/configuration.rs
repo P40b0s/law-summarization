@@ -1,45 +1,121 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use figment::{Figment, providers::{Env, Format, Toml}, value::Value};
 use serde::Deserialize;
-use summarization_core::CoreConfiguration;
-use figment::{Figment, providers::{Env, Format, Toml}};
+use summarization_core::{CoreConfiguration, configuration::{AiConfiguration, ProcessingConfiguration, PublicationConfiguration, StorageConfiguration}};
 
-
-
-
+/// config.toml сервера. Секции `[ai]`, `[publication]`, `[processing]`, `[storage]` передаются в ядро
 #[derive(Deserialize)]
-pub struct Configuration {
-    #[serde(default = "origins")]
-    pub origins: Vec<String>,
-    #[serde(default = "port")]
-    pub server_port: u16,
-    #[serde(default = "core_configuration")]
-    pub core_configuration: CoreConfiguration,
+pub struct Configuration
+{
+    #[serde(default)]
+    pub server: ServerConfiguration,
+    pub ai: AiConfiguration,
+    pub publication: PublicationConfiguration,
+    #[serde(default)]
+    pub processing: ProcessingConfiguration,
+    #[serde(default)]
+    pub storage: StorageConfiguration,
 }
 
-fn origins() -> Vec<String>
+/// `[server]` - HTTP API
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct ServerConfiguration
 {
-    vec![
-                "http://localhost:8080".to_owned(),
-                "http://localhost:8081".to_owned(),
-                "http://localhost:80".to_owned(),
-            ]
+    /// адрес, на котором слушает API, 0.0.0.0 - все интерфейсы
+    pub host: IpAddr,
+    pub port: u16,
 }
-fn port() -> u16
+impl Default for ServerConfiguration
 {
-    8081
-}
-fn core_configuration() -> CoreConfiguration
-{
-    CoreConfiguration::default()
+    fn default() -> Self
+    {
+        Self
+        {
+            host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 8081,
+        }
+    }
 }
 
-impl Configuration {
-    pub fn new() -> Result<Self, Box<figment::Error>> {
-        Figment::new()
+impl Configuration
+{
+    /// Читает `./config.toml`, затем `/config/config.toml`, затем переменные `APP_*`
+    /// (`APP_SERVER__PORT=8082`, `APP_AI__MODEL=qwen3.6`). Неизвестные ключи - предупреждение, неверные значения - ошибка
+    pub fn new() -> anyhow::Result<Self>
+    {
+        let figment = Figment::new()
             .merge(Toml::file("config.toml"))
             .merge(Toml::file("/config/config.toml"))
-            // APP_SERVER_PORT=8082, APP_CORE_CONFIGURATION__CHECK_PERIOD_MIN=10
-            .merge(Env::prefixed("APP_").split("__"))
-            .extract()
-            .map_err(Box::new)
+            .merge(Env::prefixed("APP_").split("__"));
+        let configuration: Self = figment.extract()?;
+        // второй проход по тем же данным только чтобы найти опечатки в ключах, ошибки уже проверены выше
+        let value: Value = figment.extract()?;
+        let _ = serde_ignored::deserialize(&value, |path| tracing::warn!("Неизвестный параметр конфигурации `{path}`, он не используется"))
+            .map(|_: Self| ());
+        let errors = configuration.validate();
+        if !errors.is_empty()
+        {
+            anyhow::bail!("Ошибки в конфигурации:\n  - {}", errors.join("\n  - "));
+        }
+        Ok(configuration)
+    }
+
+    fn validate(&self) -> Vec<String>
+    {
+        self.core().validate()
+    }
+
+    pub fn address(&self) -> SocketAddr
+    {
+        SocketAddr::new(self.server.host, self.server.port)
+    }
+
+    /// Настройки ядра
+    pub fn core(&self) -> CoreConfiguration
+    {
+        CoreConfiguration
+        {
+            ai: self.ai.clone(),
+            publication: self.publication.clone(),
+            processing: self.processing.clone(),
+            storage: self.storage.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn example_config_is_valid()
+    {
+        let figment = Figment::new().merge(Toml::file(concat!(env!("CARGO_MANIFEST_DIR"), "/../config.toml")));
+        let configuration: Configuration = figment.extract().unwrap();
+        assert!(configuration.validate().is_empty(), "{:?}", configuration.validate());
+        let value: Value = figment.extract().unwrap();
+        let mut unknown = Vec::new();
+        let _: Configuration = serde_ignored::deserialize(&value, |path| unknown.push(path.to_string())).unwrap();
+        assert!(unknown.is_empty(), "неизвестные ключи в config.toml: {unknown:?}");
+    }
+
+    #[test]
+    fn unknown_keys_are_reported()
+    {
+        let value: Value = Figment::new().merge(Toml::string(r#"
+            server_port = 8081
+            [ai]
+            model = "qwen"
+            check_period = 5
+            [publication]
+            signatories = ["x"]
+        "#)).extract().unwrap();
+        let mut unknown = Vec::new();
+        let _: Configuration = serde_ignored::deserialize(&value, |path| unknown.push(path.to_string())).unwrap();
+        unknown.sort();
+        assert_eq!(unknown, ["ai.check_period", "server_port"]);
     }
 }

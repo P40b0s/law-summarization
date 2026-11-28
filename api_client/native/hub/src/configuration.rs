@@ -1,32 +1,63 @@
 use serde::Deserialize;
-use figment::{Figment, providers::{Env, Format, Toml}};
+use figment::{Figment, providers::{Env, Format, Toml}, value::Value};
 
 
+/// config.toml клиента, лежит в рабочей директории (в релизе под Windows - рядом с exe)
 #[derive(Deserialize)]
-pub struct Configuration 
+#[serde(default)]
+pub struct Configuration
 {
-    #[serde(default = "service_addresse")]
-    pub service_addresse: String,
-    #[serde(default = "service_port")]
-    pub service_port: u16,
+    /// адрес сервера суммаризации, например `http://192.168.0.10:8081`
+    pub server_url: String,
+}
+impl Default for Configuration
+{
+    fn default() -> Self
+    {
+        Self { server_url: "http://127.0.0.1:8081".to_owned() }
+    }
 }
 
-fn service_addresse() -> String
+impl Configuration
 {
-    "127.0.0.1".to_owned()
-}
-fn service_port() -> u16
-{
-    8081
-}
-
-impl Configuration {
-    pub fn new() -> Result<Self, Box<figment::Error>> {
-        Figment::new()
+    /// Читает `./config.toml`, затем переменные `APP_*` (`APP_SERVER_URL`).
+    /// Вместе с конфигурацией возвращаются предупреждения о неизвестных ключах
+    pub fn new() -> anyhow::Result<(Self, Vec<String>)>
+    {
+        let figment = Figment::new()
             .merge(Toml::file("config.toml"))
-            .merge(Toml::file("/config/config.toml"))
-            .merge(Env::prefixed("APP_"))
-            .extract()
-            .map_err(Box::new)
+            .merge(Env::prefixed("APP_"));
+        let configuration: Self = figment.extract()?;
+        let mut warnings = Vec::new();
+        let value: Value = figment.extract()?;
+        let _ = serde_ignored::deserialize(&value, |path| warnings.push(format!("Неизвестный параметр конфигурации `{path}`, он не используется")))
+            .map(|_: Self| ());
+        let url = configuration.server_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err()
+        {
+            anyhow::bail!("server_url: неверный адрес сервера `{url}`, ожидается вида http://127.0.0.1:8081");
+        }
+        Ok((configuration, warnings))
+    }
+
+    /// Базовый адрес API сервера
+    /// Адрес сервера без завершающего `/`, к нему добавляются пути из [`shared::routes`]
+    pub fn base_url(&self) -> String
+    {
+        self.server_url.trim().trim_end_matches('/').to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn base_url()
+    {
+        let configuration = Configuration { server_url: " http://10.0.0.1:8081/ ".to_owned() };
+        assert_eq!(configuration.base_url(), "http://10.0.0.1:8081");
+        assert_eq!(Configuration::default().base_url(), "http://127.0.0.1:8081");
     }
 }

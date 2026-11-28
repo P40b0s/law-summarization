@@ -45,6 +45,7 @@ class MyApp extends StatelessWidget
       valueListenable: themeNotifier,
       builder: (_, ThemeMode currentMode, _) {
         return MaterialApp(
+      title: 'Сервис суммаризации',
       theme: AppTheme.light,
       darkTheme: AppTheme.dark,
       themeMode: currentMode,
@@ -85,7 +86,7 @@ class MyApp extends StatelessWidget
                           label: Text('${errorProvider.count}'),
                           child: const Icon(Icons.history),
                         ),
-                        tooltip: 'Ошибки',
+                        tooltip: 'Уведомления',
                         onPressed: () => RecentErrorsPanel.show(context),
                       ),
               ),

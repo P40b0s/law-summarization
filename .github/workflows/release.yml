@@ -154,8 +154,7 @@ jobs:
         run: |
           @"
           # адрес сервера суммаризации
-          service_addresse = "127.0.0.1"
-          service_port = 8081
+          server_url = "http://127.0.0.1:8081"
           "@ | Set-Content -Encoding utf8 build/windows/x64/runner/Release/config.toml
 
       - name: Package

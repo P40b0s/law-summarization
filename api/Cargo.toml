@@ -17,10 +17,9 @@ publication-client.workspace = true
 utilites.workspace = true
 figment.workspace = true
 summarization-core = { path = "../summarization-core" }
-arc-swap.workspace = true
 tower-http.workspace = true
-include_dir = "0.7.4"
 thiserror="2.0.18"
 chrono = "0.4.45"
 tokio-stream = {version = "0.1.18", features = ["sync"]}
 futures = "0.3.32"
+serde_ignored = "0.1.14"

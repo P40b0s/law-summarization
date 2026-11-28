@@ -24,7 +24,15 @@ pub async fn create_actors()
     // Create actor contexts.
     let cfg = match Configuration::new()
     {
-        Ok(cfg) => Arc::new(cfg),
+        Ok((cfg, warnings)) =>
+        {
+            for warning in warnings
+            {
+                tracing::warn!("{warning}");
+                ErrorSignal { error: warning, severity: ErrorSeverity::Warning }.send_signal_to_dart();
+            }
+            Arc::new(cfg)
+        },
         Err(e) =>
         {
             tracing::error!("Ошибка загрузки конфигурации: {}", e);

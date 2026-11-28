@@ -8,11 +8,12 @@ use super::connection::new_connection;
 use super::documents::{DocumentsTable, DocumentsDbo};
 use super::pages::PagesTable;
 
-pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>)
+/// `database` - путь к файлу базы, относительный - от рабочей директории
+pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>, database: String)
 {
     tokio::spawn(async move 
     {
-        match database_service(receiver).await
+        match database_service(receiver, &database).await
         {
             Ok(_) => info!("Database service stopped"),
             Err(e) => 
@@ -25,9 +26,9 @@ pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>)
     });
 }
 
-async fn database_service(mut receiver: mpsc::Receiver<DbCommand>) -> anyhow::Result<()>
+async fn database_service(mut receiver: mpsc::Receiver<DbCommand>, database: &str) -> anyhow::Result<()>
 {
-    let pool = Arc::new(new_connection("law_summaries").await?);
+    let pool = Arc::new(new_connection(database).await?);
     let documents = DocumentsTable::new(Arc::clone(&pool)).await?;
     let pages = PagesTable::new(pool).await?;
     while let Some(command) = receiver.recv().await 

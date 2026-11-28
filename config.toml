@@ -1,13 +1,37 @@
-origins = ["http://localhost:8080", "http://localhost:8081", "http://localhost:80", "http://192.168.0.162:8081"]
-server_port = 8081
-[core_configuration]
-ai_service_url = "http://10.0.0.2:8080"
-# Подписанты, документы которых обрабатываются.
+# Конфигурация сервера суммаризации.
+# Читается из ./config.toml, затем /config/config.toml, затем из переменных окружения APP_*:
+# секция и ключ разделяются двумя подчеркиваниями, например APP_SERVER__PORT=8082, APP_AI__MODEL=qwen3.6
+# Закомментированные параметры показывают значения по умолчанию.
+
+[server]
+# адрес, на котором слушает API, 0.0.0.0 - все интерфейсы
+# host = "0.0.0.0"
+# port = 8081
+
+[ai]
+# адрес llama-server
+url = "http://10.0.0.2:8080"
+# имя модели в запросах к llama-server (обязательно)
+model = "qwen3.6"
+# таймаут одного запроса к модели, сек
+# request_timeout_sec = 600
+# максимальный размер фрагмента текста в токенах, документы больше пересказываются по частям
+# (дополнительно ограничивается контекстом модели)
+# fragment_tokens = 100000
+# штраф за повторы при составлении краткого содержания, без параметра используется настройка llama-server (--repeat-penalty)
+# summary_repeat_penalty = 1.0
+
+[publication]
+# api_url = "http://publication.pravo.gov.ru/api/"
+# base_url = "http://publication.pravo.gov.ru/"
+# Подписанты, документы которых обрабатываются (обязательно).
 # Строка с id - все виды документов подписанта.
 # Таблица - только перечисленные виды: { id = "<id подписанта>", document_types = ["<id вида>", ...] }
 # Пример: только постановления Правительства
 #   { id = "8005d8c9-4b6d-48d3-861a-2a37e69fccb3", document_types = ["fd5a8766-f6fd-4ac2-8fd9-66f414d314ac"] },
-document_signatories = [
+# Справочники: http://publication.pravo.gov.ru/api/SignatoryAuthorities
+#              http://publication.pravo.gov.ru/api/DocumentTypes?SignatoryAuthorityId=<id>
+signatories = [
     # Президент Российской Федерации
     #   e0c56da5-17f1-40ac-a10f-8a9a1cee0c4e  Закон РФ о поправке к Конституции РФ
     #   93273da3-3133-4acf-96c2-4adc1ae70e19  Федеральный конституционный закон
@@ -46,14 +70,19 @@ document_signatories = [
     #   (и др.: поправки, дополнения, меморандумы, уставы, кодексы, сообщения МИД)
     "8fc90ffa-4caa-45ac-a2b2-41fc5df98dc5",
 ]
+
+[processing]
+# период проверки новых документов, мин
 check_period_min = 30
+# сколько дней назад проверять при старте
+# retro_days = 5
+# документы с большим количеством страниц не обрабатываются (статус skipped)
+# max_pages = 300
 # сколько раз повторять обработку документа, завершающуюся ошибкой
-max_attempts = 3
-# таймаут одного запроса к llama, сек
-ai_request_timeout_sec = 600
-# максимальный размер фрагмента текста в токенах, документы больше пересказываются по частям
-summary_fragment_tokens = 100000
+# max_attempts = 3
+
+[storage]
+# файл базы SQLite, относительный путь - от рабочей директории
+# database = "law_summaries.sq3"
 # сколько дней хранить распознанный текст страниц (для продолжения после сбоя и пересоставления саммари)
-page_cache_days = 30
-# штраф за повторы при составлении краткого содержания, без параметра используется настройка llama-server (--repeat-penalty)
-# summary_repeat_penalty = 1.0
+# page_cache_days = 30
