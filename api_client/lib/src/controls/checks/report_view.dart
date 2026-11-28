@@ -145,7 +145,8 @@ class _DocumentCard extends StatelessWidget
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(doc.complexName, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w500), maxLines: 4, overflow: TextOverflow.ellipsis),
+                      //полностью: наименование сверяется с отличиями ниже
+                      Text(doc.complexName, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w500)),
                       Text('${doc.eoNumber}, страниц: ${doc.pagesCount}', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14)),
                     ],
                   ),

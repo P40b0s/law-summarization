@@ -94,7 +94,7 @@ Widget checkStatusIcon(CheckStatus status)
 ///Фрагмент с отличием в квадратных скобках: `измене[н]ий`, пустые скобки - символов нет (показывается ∅)
 TextSpan highlightDifference(String text, TextStyle base, TextStyle highlight)
 {
-  final spans = <TextSpan>[];
+  final spans = <InlineSpan>[];
   var rest = text;
   while (true)
   {
@@ -107,10 +107,32 @@ TextSpan highlightDifference(String text, TextStyle base, TextStyle highlight)
     }
     if (open > 0) spans.add(TextSpan(text: rest.substring(0, open)));
     final diff = rest.substring(open + 1, close);
-    spans.add(TextSpan(text: diff.isEmpty ? '∅' : diff, style: highlight));
+    spans.add(diff.isEmpty ? _missing(highlight) : TextSpan(text: diff, style: highlight));
     rest = rest.substring(close + 1);
   }
   return TextSpan(style: base, children: spans);
+}
+
+///Пустые скобки: в этом месте символов нет (на странице пропущено то, что есть в карточке, или наоборот)
+InlineSpan _missing(TextStyle highlight)
+{
+  final color = highlight.color ?? Colors.red;
+  return WidgetSpan(
+    alignment: PlaceholderAlignment.middle,
+    child: Tooltip(
+      message: 'Здесь символов нет, а в другой строке на этом месте есть',
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 1),
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.12),
+          border: Border.all(color: color.withValues(alpha: 0.6)),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text('нет', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: color)),
+      ),
+    ),
+  );
 }
 
 ///Прогресс выполняемого отчета. Цвета заданы явно: трек M3 по умолчанию (`secondaryContainer`) сливается
