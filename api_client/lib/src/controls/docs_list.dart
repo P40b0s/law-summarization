@@ -1,4 +1,5 @@
 import 'package:api_client/src/bindings/bindings.dart';
+import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -156,7 +157,12 @@ class _DocumentsListState extends State<DocumentsList>
             child: ListTile(
               leading: Icon(Icons.document_scanner_rounded),
               title: Text('Список документов за $date'),
-              subtitle: Text('Процесс: $checked/$overall')
+              subtitle: Text('Процесс: $checked/$overall'),
+              trailing: IconButton(
+                tooltip: 'Подписанты для суммаризации',
+                icon: const Icon(Icons.account_balance),
+                onPressed: () => showSignatoriesDialog(context),
+              ),
               )
           ),
           IconButton(onPressed: () => context.appServices.eventBus.calendarEvents.nextDate(), icon: const Icon(Icons.arrow_forward_ios)),

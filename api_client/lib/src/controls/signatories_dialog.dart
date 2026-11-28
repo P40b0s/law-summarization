@@ -3,10 +3,11 @@ import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
 
-///Подписанты, документы которых суммаризируются: применяются на сервере без перезапуска (сразу проверяются
-///прошедшие `retro_days` дней) и сохраняются в config.toml
-Future<void> showSignatoriesDialog(BuildContext context) =>
-  showDialog(context: context, barrierDismissible: false, builder: (_) => const _SignatoriesDialog());
+///Подписанты, документы которых суммаризируются ([checks] = false: применяются без перезапуска, сразу проверяются
+///прошедшие `retro_days` дней) или проверяются ([checks] = true: пусто - все документы дня, со следующего прогона).
+///Сохраняются в config.toml
+Future<void> showSignatoriesDialog(BuildContext context, {bool checks = false}) =>
+  showDialog(context: context, barrierDismissible: false, builder: (_) => _SignatoriesDialog(checks: checks));
 
 ///Подписант в редактировании: пустые виды - все виды документов
 class _Edit
@@ -19,7 +20,8 @@ class _Edit
 
 class _SignatoriesDialog extends StatefulWidget
 {
-  const _SignatoriesDialog();
+  final bool checks;
+  const _SignatoriesDialog({required this.checks});
   @override
   State<_SignatoriesDialog> createState() => _SignatoriesDialogState();
 }
@@ -36,10 +38,13 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
   void initState()
   {
     super.initState();
-    _subs.add(SignatoriesResponse.rustSignalStream.listen((pack) => _onSignatories(pack.message)));
+    _subs.add(SignatoriesResponse.rustSignalStream.listen((pack)
+    {
+      if (pack.message.checks == widget.checks) _onSignatories(pack.message);
+    }));
     //отказ сервера приходит общей ошибкой (ее показывает тост), окно остается открытым
     _subs.add(ErrorSignal.rustSignalStream.listen((_) { if (mounted && _saving) setState(() => _saving = false); }));
-    SignatoriesRequest().sendSignalToRust();
+    SignatoriesRequest(checks: widget.checks).sendSignalToRust();
   }
 
   void _onSignatories(SignatoriesResponse response)
@@ -48,7 +53,11 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
     if (response.saved)
     {
       context.appServices.errorService.spawnError(
-        'Подписанты сохранены (${response.signatories.length}), документы за прошедшие дни проверяются',
+        widget.checks
+          ? (response.signatories.isEmpty
+              ? 'Подписанты проверок сброшены: проверяются все документы дня'
+              : 'Подписанты проверок сохранены (${response.signatories.length}), применятся со следующего прогона')
+          : 'Подписанты сохранены (${response.signatories.length}), документы за прошедшие дни проверяются',
         severity: ErrorSeverity.success);
       Navigator.pop(context);
       return;
@@ -101,7 +110,7 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
   void _save()
   {
     setState(() => _saving = true);
-    SaveSignatoriesRequest(signatories: [
+    SaveSignatoriesRequest(checks: widget.checks, signatories: [
       for (final i in _items) Signatory(id: i.id, name: i.name, documentTypes: i.types),
     ]).sendSignalToRust();
   }
@@ -111,7 +120,7 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
   {
     final scheme = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: const Text('Подписанты для суммаризации'),
+      title: Text(widget.checks ? 'Подписанты для проверок' : 'Подписанты для суммаризации'),
       content: SizedBox(
         width: 720,
         height: 560,
@@ -120,13 +129,16 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
           : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Обрабатываются документы этих подписантов. Изменения применяются без перезапуска, '
-                  'документы за прошедшие дни (processing.retro_days) проверяются сразу после сохранения. '
-                  'На проверки документов не влияет: они проверяют все документы дня.'),
+                Text(widget.checks
+                  ? 'Проверяются документы этих подписантов. Пустой список - все документы дня (~800-1100, включая региональные). '
+                    'Применяется со следующего прогона, на суммаризацию не влияет.'
+                  : 'Обрабатываются документы этих подписантов. Изменения применяются без перезапуска, '
+                    'документы за прошедшие дни (processing.retro_days) проверяются сразу после сохранения. '
+                    'На проверки документов не влияет, у них свой список.'),
                 const SizedBox(height: 12),
                 Expanded(
                   child: _items.isEmpty
-                    ? const Center(child: Text('Нет подписантов - нечего обрабатывать'))
+                    ? Center(child: Text(widget.checks ? 'Список пуст - проверяются все документы дня' : 'Нет подписантов - нечего обрабатывать'))
                     : ListView.separated(
                         itemCount: _items.length,
                         separatorBuilder: (_, _) => const Divider(height: 1),
@@ -186,7 +198,8 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
             ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
             : const Icon(Icons.save),
           label: const Text('Сохранить'),
-          onPressed: _loaded && !_saving && _changed && _items.isNotEmpty ? _save : null,
+          //у суммаризации пустой список - нечего обрабатывать, у проверок - все документы
+          onPressed: _loaded && !_saving && _changed && (widget.checks || _items.isNotEmpty) ? _save : null,
         ),
       ],
     );

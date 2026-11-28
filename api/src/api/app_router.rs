@@ -5,7 +5,7 @@ use checker_core::{Cancel, Delete, Resume, CheckerEvent, Recheck};
 use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, DocumentTypesRequest, NamedItem, SignatoriesSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
-use crate::{error::AppError, state::AppState};
+use crate::{error::AppError, settings::SignatoriesTarget, state::AppState};
 
 pub fn app_router(app_state: Arc<AppState>) -> Router
 {
@@ -24,6 +24,8 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_RESUME, post(resume_check))
         .route(routes::SETTINGS_SIGNATORIES, get(get_signatories))
         .route(routes::SETTINGS_SIGNATORIES_SAVE, post(save_signatories))
+        .route(routes::CHECKS_SIGNATORIES, get(get_checks_signatories))
+        .route(routes::CHECKS_SIGNATORIES_SAVE, post(save_checks_signatories))
         .route(routes::DIRECTORY_SIGNATORIES, get(get_directory_signatories))
         .route(routes::DIRECTORY_DOCUMENT_TYPES, post(get_directory_document_types))
         .route(routes::CHECKS_SETTINGS, get(get_checker_settings))
@@ -149,7 +151,21 @@ pub async fn resume_check(
 
 pub async fn get_signatories(State(app_state): State<Arc<AppState>>) -> Json<SignatoriesSettings>
 {
-    Json(app_state.settings_service.signatories().await)
+    Json(app_state.settings_service.signatories(SignatoriesTarget::Summarization).await)
+}
+
+pub async fn get_checks_signatories(State(app_state): State<Arc<AppState>>) -> Json<SignatoriesSettings>
+{
+    Json(app_state.settings_service.signatories(SignatoriesTarget::Checks).await)
+}
+
+/// Подписанты проверок: пусто - все документы дня, применяются со следующего прогона
+pub async fn save_checks_signatories(
+    State(app_state): State<Arc<AppState>>,
+    Json(settings): Json<SignatoriesSettings>)
+-> Result<Json<SignatoriesSettings>, AppError>
+{
+    Ok(Json(app_state.settings_service.save_signatories(SignatoriesTarget::Checks, settings).await?))
 }
 
 /// Подписанты суммаризации: применяются сразу (внеочередная проверка за `retro_days`) и сохраняются в config.toml
@@ -158,7 +174,7 @@ pub async fn save_signatories(
     Json(settings): Json<SignatoriesSettings>)
 -> Result<Json<SignatoriesSettings>, AppError>
 {
-    Ok(Json(app_state.settings_service.save_signatories(settings).await?))
+    Ok(Json(app_state.settings_service.save_signatories(SignatoriesTarget::Summarization, settings).await?))
 }
 
 pub async fn get_directory_signatories(State(app_state): State<Arc<AppState>>) -> Result<Json<Vec<NamedItem>>, AppError>

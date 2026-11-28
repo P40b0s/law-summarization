@@ -24,6 +24,8 @@ pub struct CheckerConfiguration
     pub max_pages: u32,
     pub blank_page: BlankPageConfiguration,
     pub title: TitleConfiguration,
+    /// подписанты, документы которых проверяются (как `publication.signatories`), пусто - все документы дня
+    pub signatories: Vec<publication_core::SignatoryFilter>,
 }
 
 impl Default for CheckerConfiguration
@@ -41,6 +43,7 @@ impl Default for CheckerConfiguration
             max_pages: 1000,
             blank_page: BlankPageConfiguration::default(),
             title: TitleConfiguration::default(),
+            signatories: Vec::new(),
         }
     }
 }
@@ -56,6 +59,16 @@ impl CheckerConfiguration
         check(self.max_period_days > 0, "checker.max_period_days должен быть больше 0");
         check(self.download_parallel > 0, "checker.download_parallel должен быть больше 0");
         self.settings().validate(errors);
+        if self.signatories.iter().any(|s| s.id().trim().is_empty())
+        {
+            errors.push("checker.signatories: пустой id подписанта".to_owned());
+        }
+    }
+
+    /// Подходит ли документ под фильтр подписантов (пустой фильтр - все документы)
+    pub fn accepts(&self, signatory_id: &str, document_type_id: &str) -> bool
+    {
+        self.signatories.is_empty() || self.signatories.iter().any(|s| s.id() == signatory_id && s.accepts(document_type_id))
     }
 
     /// Подбираемые параметры проверок

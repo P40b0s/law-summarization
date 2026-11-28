@@ -2,6 +2,7 @@ import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
 import 'package:api_client/src/controls/checks/report_view.dart';
 import 'package:api_client/src/controls/checks/settings_dialog.dart';
+import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
 import 'package:api_client/src/services.dart';
@@ -92,26 +93,32 @@ class ReportsPanel extends StatelessWidget
       elevation: 2,
       child: Column(
         children: [
-          ListTile(
-            leading: const Icon(Icons.fact_check),
-            title: const Text('Отчеты проверок', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
+          const ListTile(
+            leading: Icon(Icons.fact_check),
+            title: Text('Отчеты проверок', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
+          ),
+          //отчеты обновляются из SSE, после переподключения список перечитывается сам
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                IconButton(
-                  tooltip: 'Параметры проверок',
-                  icon: const Icon(Icons.tune),
-                  onPressed: () => showCheckerSettings(context),
-                ),
-                IconButton(
-                  tooltip: 'Обновить',
-                  icon: const Icon(Icons.refresh),
-                  onPressed: service.refreshReports,
-                ),
                 FilledButton.icon(
                   icon: const Icon(Icons.play_arrow),
-                  label: const Text('Проверить'),
+                  label: const Text('Проверить период'),
                   onPressed: () => _run(context),
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.account_balance),
+                  label: const Text('Подписанты'),
+                  onPressed: () => showSignatoriesDialog(context, checks: true),
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.tune),
+                  label: const Text('Параметры'),
+                  onPressed: () => showCheckerSettings(context),
                 ),
               ],
             ),

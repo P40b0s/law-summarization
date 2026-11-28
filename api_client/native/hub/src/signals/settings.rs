@@ -2,13 +2,18 @@
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
+/// `checks` - подписанты проверок (пусто - все документы дня), иначе суммаризации
 #[derive(Deserialize, DartSignal)]
-pub struct SignatoriesRequest {}
+pub struct SignatoriesRequest
+{
+    pub checks: bool,
+}
 
 /// Текущие подписанты: ответ на запрос и на сохранение (`saved`)
 #[derive(Serialize, RustSignal)]
 pub struct SignatoriesResponse
 {
+    pub checks: bool,
     pub signatories: Vec<Signatory>,
     /// ответ на сохранение: применены, записаны в config.toml, запущена проверка за прошедшие дни
     pub saved: bool,
@@ -18,6 +23,7 @@ pub struct SignatoriesResponse
 #[derive(Deserialize, DartSignal)]
 pub struct SaveSignatoriesRequest
 {
+    pub checks: bool,
     pub signatories: Vec<Signatory>,
 }
 

@@ -305,14 +305,15 @@ impl Notifiable<SaveCheckerSettingsRequest> for ServicesActor
 #[async_trait]
 impl Notifiable<SignatoriesRequest> for ServicesActor
 {
-  async fn notify(&mut self, _: SignatoriesRequest, _: &Context<Self>)
+  async fn notify(&mut self, msg: SignatoriesRequest, _: &Context<Self>)
   {
     let client = Arc::clone(&self.client);
     spawn(async move
     {
-      match client.signatories().await
+      let checks = msg.checks;
+      match client.signatories(checks).await
       {
-        Ok(s) => SignatoriesResponse { signatories: s.signatories.into_iter().map(Into::into).collect(), saved: false }.send_signal_to_dart(),
+        Ok(s) => SignatoriesResponse { checks, signatories: s.signatories.into_iter().map(Into::into).collect(), saved: false }.send_signal_to_dart(),
         Err(e) => send_error(e),
       }
     });
@@ -327,10 +328,11 @@ impl Notifiable<SaveSignatoriesRequest> for ServicesActor
     let client = Arc::clone(&self.client);
     spawn(async move
     {
+      let checks = msg.checks;
       let req = shared::SignatoriesSettings { signatories: msg.signatories.into_iter().map(Into::into).collect() };
-      match client.save_signatories(&req).await
+      match client.save_signatories(checks, &req).await
       {
-        Ok(s) => SignatoriesResponse { signatories: s.signatories.into_iter().map(Into::into).collect(), saved: true }.send_signal_to_dart(),
+        Ok(s) => SignatoriesResponse { checks, signatories: s.signatories.into_iter().map(Into::into).collect(), saved: true }.send_signal_to_dart(),
         Err(e) => send_error(e),
       }
     });

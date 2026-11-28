@@ -12,7 +12,7 @@ use shared::{routes, CalendarRequest, DocumentPublicationDateRequest, DocumentPu
 use tokio::{sync::watch, time::{Instant, sleep}};
 use tracing::error;
 
-use crate::{configuration::Configuration, signals::{CheckReportDeleted, CheckReportUpdated, DocumentRechecked, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
+use crate::{configuration::Configuration, signals::{CheckReportDeleted, CheckReportUpdated, CheckReportsResponse, DocumentRechecked, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
 
 /// Сервер шлет Health раз в 10 сек, но перед отправкой опрашивает llama (таймаут до 5 сек),
 /// поэтому интервал между пингами плавает 5..15 сек. Считаем сервер недоступным только после
@@ -193,14 +193,15 @@ impl ApiClient
         self.post_accepted(routes::CHECKS_RECHECK, req).await
     }
 
-    pub async fn signatories(&self) -> Result<shared::SignatoriesSettings>
+    /// `checks` - подписанты проверок, иначе суммаризации
+    pub async fn signatories(&self, checks: bool) -> Result<shared::SignatoriesSettings>
     {
-        self.get_json(routes::SETTINGS_SIGNATORIES).await
+        self.get_json(if checks { routes::CHECKS_SIGNATORIES } else { routes::SETTINGS_SIGNATORIES }).await
     }
 
-    pub async fn save_signatories(&self, req: &shared::SignatoriesSettings) -> Result<shared::SignatoriesSettings>
+    pub async fn save_signatories(&self, checks: bool, req: &shared::SignatoriesSettings) -> Result<shared::SignatoriesSettings>
     {
-        self.post_json(routes::SETTINGS_SIGNATORIES_SAVE, req).await
+        self.post_json(if checks { routes::CHECKS_SIGNATORIES_SAVE } else { routes::SETTINGS_SIGNATORIES_SAVE }, req).await
     }
 
     pub async fn directory_signatories(&self) -> Result<Vec<shared::NamedItem>>
@@ -335,6 +336,13 @@ impl ApiClient
                 continue;
             }
 
+            // события, пришедшие пока поток был оборван, потеряны: список отчетов перечитывается
+            // (кнопка «Обновить» не нужна). Подписка уже оформлена, новые события не пропадут
+            match self.check_reports().await
+            {
+                Ok(r) => CheckReportsResponse { reports: r.reports.into_iter().map(Into::into).collect() }.send_signal_to_dart(),
+                Err(e) => error!("Не удалось перечитать отчеты проверок после подключения к SSE: {}", e),
+            }
             if let Err(e) = self.process_sse_stream(response).await 
             {
                 error!("Поток SSE оборвался с ошибкой: {}. Переподключение через {:?}", e, retry_interval);

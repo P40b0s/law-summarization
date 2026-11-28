@@ -227,6 +227,19 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         info!("Параметры проверок изменены: {:?}", settings);
     }
 
+    /// Подписанты, документы которых проверяются, пусто - все документы дня
+    pub fn signatories(&self) -> Vec<publication_core::SignatoryFilter>
+    {
+        self.configuration.load().signatories.clone()
+    }
+
+    /// Новые подписанты (уже проверенные), применяются со следующего прогона
+    pub fn set_signatories(&self, signatories: Vec<publication_core::SignatoryFilter>)
+    {
+        info!("Подписанты проверок изменены: {}", if signatories.is_empty() { "все документы".to_owned() } else { signatories.len().to_string() });
+        self.configuration.rcu(|current| CheckerConfiguration { signatories: signatories.clone(), ..CheckerConfiguration::clone(current) });
+    }
+
     /// Подписка на изменения отчетов и итоги повторных проверок
     pub fn subscribe(&self) -> broadcast::Receiver<CheckerEvent>
     {
@@ -472,10 +485,17 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             anyhow::bail!("Не удалось получить документы за {}", failed_days.join(", "));
         }
+        // фильтр подписантов проверок (пусто - все документы дня); снимок на весь прогон
+        let filter = self.configuration.load_full();
+        if !filter.signatories.is_empty()
+        {
+            let found = documents.len();
+            documents.retain(|d| filter.accepts(&d.signatory_authority_id, &d.document_type_id));
+            info!("Отчет проверки {}: подписанты проверок - {} из {} документов", job.report_id, documents.len(), found);
+        }
         // прогресс по страницам, которые действительно проверяются: у документов длиннее max_pages только первая
         // (наименование). Считается один раз на прогон: смена параметров посреди прогона не сбивает прогресс
-        let cfg = self.configuration.load_full();
-        let check_pages: Vec<u32> = documents.iter().map(|d| checked_pages(d, &cfg)).collect();
+        let check_pages: Vec<u32> = documents.iter().map(|d| checked_pages(d, &filter)).collect();
         let pages: u64 = check_pages.iter().map(|&p| u64::from(p)).sum();
         info!("Отчет проверки {}: {} документов ({} страниц) с {} по {}", job.report_id, documents.len(), pages, job.from, job.to);
         self.publish(self.store.set_documents(job.report_id, documents.len(), pages).await?);
@@ -821,6 +841,37 @@ mod tests
         let again = service.run_manual(day, day).await.unwrap();
         wait_for(&mut events, |r| r.id == again && r.status == ReportStatus::Done).await;
         assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 9);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn signatories_filter_documents()
+    {
+        use publication_core::SignatoryFilter;
+        let path = std::env::temp_dir().join(format!("checker-signatories-{}.sq3", std::process::id()));
+        let mut configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+        configuration.title.enabled = false;
+        let source = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        let service = CheckerService::start(configuration, Arc::clone(&source), Arc::clone(&source), path.to_str().unwrap()).await.unwrap();
+        let mut events = service.subscribe();
+        let day = Local::now().date_naive() - Days::new(1);
+        // у тестовых карточек подписант "s", вид "t"
+        for (filter, expected) in [
+            (vec![], 2),
+            (vec![SignatoryFilter::All("другой".to_owned())], 0),
+            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["другой".to_owned()] }], 0),
+            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["t".to_owned()] }], 2),
+        ]
+        {
+            service.set_signatories(filter.clone());
+            assert_eq!(service.signatories(), filter);
+            let id = service.run_manual(day, day).await.unwrap();
+            let report = wait_for(&mut events, |r| r.id == id && r.status == ReportStatus::Done).await;
+            assert_eq!(report.documents, expected, "{filter:?}");
+        }
         for suffix in ["", "-wal", "-shm"]
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));

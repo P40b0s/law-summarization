@@ -47,6 +47,10 @@ pub mod routes
     /// применяются без перезапуска (сразу внеочередная проверка за `processing.retro_days`) и сохраняются
     /// в config.toml; наименования в запросе не нужны. 400 - пустой список, дубли, неизвестный подписант
     pub const SETTINGS_SIGNATORIES_SAVE: &str = v1!("/settings/signatories/save");
+    /// GET/POST - как [`SETTINGS_SIGNATORIES`] / [`SETTINGS_SIGNATORIES_SAVE`], но подписанты проверок
+    /// (`checker.signatories`): пустой список - проверяются все документы дня, применяются со следующего прогона
+    pub const CHECKS_SIGNATORIES: &str = v1!("/checks/signatories");
+    pub const CHECKS_SIGNATORIES_SAVE: &str = v1!("/checks/signatories/save");
     /// GET -> `Vec<`[`NamedItem`](super::NamedItem)`>` - справочник подписантов портала, федеральные сверху
     pub const DIRECTORY_SIGNATORIES: &str = v1!("/directory/signatories");
     /// POST [`DocumentTypesRequest`](super::DocumentTypesRequest) -> `Vec<`[`NamedItem`](super::NamedItem)`>` - виды документов подписанта
