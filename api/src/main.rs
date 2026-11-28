@@ -13,6 +13,7 @@ use state::AppState;
 use api::router;
 mod configuration;
 mod adapters;
+mod settings;
 use crate::{configuration::Configuration};
 
 
@@ -31,7 +32,8 @@ async fn main() -> anyhow::Result<()>
     tokio::spawn(async move  { background_service.start_service().await } );
     tokio::spawn(async move  { health_service.start_health_check().await } );
     let checker_service = CheckerService::start(configuration.checker.clone(), Arc::clone(&publication_service), Arc::new(RecognizedPages(Arc::clone(&summarization_service))), &configuration.storage.database).await?;
-    let app_state = AppState { summarization_service, publication_service, checker_service };
+    let settings_service = settings::SettingsService::new(Arc::clone(&checker_service));
+    let app_state = AppState { summarization_service, publication_service, checker_service, settings_service };
     info!("Апи сервера доступно на {}", &addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(Arc::new(app_state)).into_make_service_with_connect_info::<SocketAddr>()).await?;

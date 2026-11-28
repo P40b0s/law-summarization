@@ -30,6 +30,14 @@ pub mod routes
     /// POST [`RecheckDocumentRequest`](super::RecheckDocumentRequest) -> 202, 404 - нет документа в отчете,
     /// 400 - документ уже проверяется повторно
     pub const CHECKS_RECHECK: &str = v1!("/checks/recheck");
+    /// POST [`DeleteCheckReportRequest`](super::DeleteCheckReportRequest) -> 204, 404 - нет отчета,
+    /// 400 - отчет в очереди или выполняется
+    pub const CHECKS_DELETE: &str = v1!("/checks/delete");
+    /// GET -> [`CheckerSettings`](super::CheckerSettings), подбираемые параметры проверок
+    pub const CHECKS_SETTINGS: &str = v1!("/checks/settings");
+    /// POST [`CheckerSettings`](super::CheckerSettings) -> [`CheckerSettings`](super::CheckerSettings),
+    /// применяются без перезапуска и сохраняются в config.toml; 400 - неверные значения
+    pub const CHECKS_SETTINGS_SAVE: &str = v1!("/checks/settings/save");
 }
 
 mod checks;
@@ -176,6 +184,11 @@ pub enum SseMessage
     DocumentRechecked
     {
         recheck: DocumentRecheckInfo
+    },
+    /// Отчет проверки удален вместе с результатами
+    CheckReportDeleted
+    {
+        id: i64
     }
 }
 

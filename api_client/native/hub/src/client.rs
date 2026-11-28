@@ -12,7 +12,7 @@ use shared::{routes, CalendarRequest, DocumentPublicationDateRequest, DocumentPu
 use tokio::{sync::watch, time::{Instant, sleep}};
 use tracing::error;
 
-use crate::{configuration::Configuration, signals::{CheckReportUpdated, DocumentRechecked, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
+use crate::{configuration::Configuration, signals::{CheckReportDeleted, CheckReportUpdated, DocumentRechecked, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
 
 /// Сервер шлет Health раз в 10 сек, но перед отправкой опрашивает llama (таймаут до 5 сек),
 /// поэтому интервал между пингами плавает 5..15 сек. Считаем сервер недоступным только после
@@ -193,6 +193,25 @@ impl ApiClient
         self.post_accepted(routes::CHECKS_RECHECK, req).await
     }
 
+    pub async fn checker_settings(&self) -> Result<shared::CheckerSettings>
+    {
+        let url = [&self.url, routes::CHECKS_SETTINGS].concat();
+        let response = self.client.get(url).send().await?;
+        Self::check_response(response).await
+    }
+
+    /// Сохранение подбираемых параметров проверок, в ответе - примененные
+    pub async fn save_checker_settings(&self, req: &shared::CheckerSettings) -> Result<shared::CheckerSettings>
+    {
+        self.post_json(routes::CHECKS_SETTINGS_SAVE, req).await
+    }
+
+    /// Удаление завершенного отчета, ответ без тела; клиенты узнают событием SSE
+    pub async fn delete_check_report(&self, req: &shared::DeleteCheckReportRequest) -> Result<()>
+    {
+        self.post_accepted(routes::CHECKS_DELETE, req).await
+    }
+
     /// POST без тела ответа
     async fn post_accepted<Req: serde::Serialize>(&self, route: &str, req: &Req) -> Result<()>
     {
@@ -369,6 +388,10 @@ impl ApiClient
             SseMessage::DocumentRechecked { recheck } =>
             {
                 DocumentRechecked::from(recheck).send_signal_to_dart();
+            },
+            SseMessage::CheckReportDeleted { id } =>
+            {
+                CheckReportDeleted { id }.send_signal_to_dart();
             },
         }
     }

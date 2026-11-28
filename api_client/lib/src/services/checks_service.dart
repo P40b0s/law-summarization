@@ -26,6 +26,7 @@ class ChecksService
     _subs.add(CheckReportUpdated.rustSignalStream.listen((pack) => _onUpdated(pack.message.report)));
     _subs.add(CheckStarted.rustSignalStream.listen((pack) => _onStarted(pack.message.reportId)));
     _subs.add(DocumentRechecked.rustSignalStream.listen((pack) => _onRechecked(pack.message)));
+    _subs.add(CheckReportDeleted.rustSignalStream.listen((pack) => _onDeleted(pack.message.id)));
     refreshReports();
   }
 
@@ -46,6 +47,27 @@ class ChecksService
   {
     provider.setCancelling(id);
     CancelCheckRequest(id: id).sendSignalToRust();
+  }
+
+  ///Подбираемые параметры проверок, ответ - [CheckerSettingsResponse]
+  void requestSettings() => CheckerSettingsRequest().sendSignalToRust();
+
+  ///Сохранение параметров, ответ - [CheckerSettingsResponse] с `saved`, отказ - ошибка
+  void saveSettings(CheckerSettings settings) => SaveCheckerSettingsRequest(settings: settings).sendSignalToRust();
+
+  void settingsSaved() =>
+    _errorService.spawnError('Параметры проверок сохранены, применяются со следующего документа', severity: ErrorSeverity.success);
+
+  ///Удаление завершенного отчета, из списка он убирается по событию [CheckReportDeleted]
+  void delete(int id)
+  {
+    DeleteCheckReportRequest(id: id).sendSignalToRust();
+  }
+
+  void _onDeleted(int id)
+  {
+    if (provider.selectedId == id) viewer.provider.noDocument();
+    provider.remove(id);
   }
 
   ///Повторная проверка документа выбранного отчета: заново с портала и без кэша распознавания

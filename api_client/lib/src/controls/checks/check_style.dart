@@ -4,6 +4,8 @@ import 'package:intl/intl.dart';
 
 final _date = DateFormat('dd.MM.yyyy');
 final _dateTime = DateFormat('dd.MM.yyyy HH:mm');
+///1 234 567 - разряды через пробел
+final _count = NumberFormat.decimalPattern('ru');
 
 String formatDate(String value)
 {
@@ -109,4 +111,128 @@ TextSpan highlightDifference(String text, TextStyle base, TextStyle highlight)
     rest = rest.substring(close + 1);
   }
   return TextSpan(style: base, children: spans);
+}
+
+///Прогресс выполняемого отчета. Цвета заданы явно: трек M3 по умолчанию (`secondaryContainer`) сливается
+///с фоном выбранного отчета, а зазор и точка в конце трека выглядят как отдельная полоска
+class ReportProgress extends StatelessWidget
+{
+  final CheckReport report;
+  const ReportProgress({super.key, required this.report});
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+      child: LinearProgressIndicator(
+        value: reportProgress(report),
+        minHeight: 6,
+        borderRadius: BorderRadius.circular(3),
+        color: scheme.primary,
+        backgroundColor: scheme.surfaceContainerHighest,
+        trackGap: 0,
+        stopIndicatorRadius: 0,
+        stopIndicatorColor: Colors.transparent,
+      ),
+    );
+  }
+}
+
+///Доля проверенного: по страницам (документы бывают и по 1, и по 1000 страниц), у старых отчетов - по документам
+double? reportProgress(CheckReport report)
+{
+  if (report.pages > 0) return report.pagesProcessed / report.pages;
+  return report.documents == 0 ? null : report.processed / report.documents;
+}
+
+///Документы, страницы и проблемы отчета плашками. [compact] - без подписей (подписи во всплывающей подсказке)
+class ReportStats extends StatelessWidget
+{
+  final CheckReport report;
+  final bool compact;
+  const ReportStats({super.key, required this.report, this.compact = false});
+
+  ///пока не все проверено - «проверено / всего», иначе только всего
+  static String _progress(int done, int total) =>
+    done == total ? _count.format(total) : '${_count.format(done)} / ${_count.format(total)}';
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final scheme = Theme.of(context).colorScheme;
+    final problems = report.problems;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      children: [
+        _Stat(
+          icon: Icons.description_outlined,
+          label: 'Документы',
+          hint: 'Проверено документов из найденных',
+          value: _progress(report.processed, report.documents),
+          compact: compact,
+        ),
+        //у отчетов старой версии страницы не считались
+        if (report.pages > 0)
+          _Stat(
+            icon: Icons.auto_stories_outlined,
+            label: 'Страницы',
+            hint: 'Страниц в проверенных документах из всех',
+            value: _progress(report.pagesProcessed, report.pages),
+            compact: compact,
+          ),
+        _Stat(
+          icon: problems > 0 ? Icons.report_problem : Icons.check_circle_outline,
+          label: 'С проблемами',
+          hint: 'Документов, у которых хотя бы одна проверка не пройдена',
+          value: _count.format(problems),
+          compact: compact,
+          color: problems > 0 ? scheme.error : Colors.green.shade700,
+        ),
+      ],
+    );
+  }
+}
+
+class _Stat extends StatelessWidget
+{
+  final IconData icon;
+  final String label;
+  final String hint;
+  final String value;
+  final bool compact;
+  final Color? color;
+  const _Stat({required this.icon, required this.label, required this.hint, required this.value, required this.compact, this.color});
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final scheme = Theme.of(context).colorScheme;
+    final accent = color ?? scheme.primary;
+    final size = compact ? 14.0 : 15.0;
+    return Tooltip(
+      message: compact ? '$label: $hint' : hint,
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10, vertical: compact ? 3 : 5),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: accent.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: compact ? 16 : 18, color: accent),
+            const SizedBox(width: 5),
+            Text.rich(TextSpan(children: [
+              if (!compact) TextSpan(text: '$label  ', style: TextStyle(fontSize: size, color: scheme.onSurfaceVariant)),
+              TextSpan(text: value, style: TextStyle(fontSize: size, fontWeight: FontWeight.w600, color: scheme.onSurface, fontFeatures: const [FontFeature.tabularFigures()])),
+            ])),
+          ],
+        ),
+      ),
+    );
+  }
 }

@@ -1,6 +1,7 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
 import 'package:api_client/src/controls/checks/report_view.dart';
+import 'package:api_client/src/controls/checks/settings_dialog.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
 import 'package:api_client/src/services.dart';
@@ -98,6 +99,11 @@ class ReportsPanel extends StatelessWidget
               mainAxisSize: MainAxisSize.min,
               children: [
                 IconButton(
+                  tooltip: 'Параметры проверок',
+                  icon: const Icon(Icons.tune),
+                  onPressed: () => showCheckerSettings(context),
+                ),
+                IconButton(
                   tooltip: 'Обновить',
                   icon: const Icon(Icons.refresh),
                   onPressed: service.refreshReports,
@@ -140,6 +146,23 @@ class _ReportTile extends StatelessWidget
   final CheckReport report;
   const _ReportTile({required this.report});
 
+  Future<void> _confirmDelete(BuildContext context) async
+  {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Удалить отчет?'),
+        content: Text('Отчет проверки за ${reportPeriod(report)} будет удален вместе с результатами.'
+          '${report.trigger == ReportTrigger.schedule ? '\nПроверка по расписанию за этот день будет выполнена заново при следующем запуске расписания.' : ''}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Удалить')),
+        ],
+      ),
+    );
+    if (confirmed == true && context.mounted) context.appServices.checksService.delete(report.id);
+  }
+
   @override
   Widget build(BuildContext context)
   {
@@ -164,10 +187,13 @@ class _ReportTile extends StatelessWidget
               key: ValueKey(report.id),
               leading: reportStatusIcon(report),
               title: Text(reportPeriod(report), style: const TextStyle(fontSize: 17)),
-              subtitle: Text(
-                '${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}\n'
-                'Проверено ${report.processed} из ${report.documents}, проблем: ${report.problems}',
-                style: const TextStyle(fontSize: 15),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}', style: const TextStyle(fontSize: 15)),
+                  const SizedBox(height: 6),
+                  ReportStats(report: report, compact: true),
+                ],
               ),
               isThreeLine: true,
               trailing: active
@@ -176,10 +202,14 @@ class _ReportTile extends StatelessWidget
                     icon: const Icon(Icons.stop_circle_outlined),
                     onPressed: provider.isCancelling(report.id) ? null : () => service.cancel(report.id),
                   )
-                : null,
+                : IconButton(
+                    tooltip: 'Удалить отчет',
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: () => _confirmDelete(context),
+                  ),
             ),
             if (report.status == ReportStatus.running)
-              LinearProgressIndicator(value: report.documents == 0 ? null : report.processed / report.documents),
+              ReportProgress(report: report),
           ],
         ),
       ),

@@ -45,6 +45,18 @@ impl Default for ServerConfiguration
     }
 }
 
+/// файлы конфигурации в порядке чтения, следующий перекрывает предыдущий
+const LOCAL_FILE: &str = "config.toml";
+const GLOBAL_FILE: &str = "/config/config.toml";
+
+/// Файл для сохранения параметров из клиента: `/config/config.toml`, если есть (он читается последним
+/// и перекрывает локальный), иначе `./config.toml`
+pub fn writable_file() -> std::path::PathBuf
+{
+    let global = std::path::Path::new(GLOBAL_FILE);
+    if global.exists() { global.to_owned() } else { LOCAL_FILE.into() }
+}
+
 impl Configuration
 {
     /// Читает `./config.toml`, затем `/config/config.toml`, затем переменные `APP_*`
@@ -52,8 +64,8 @@ impl Configuration
     pub fn new() -> anyhow::Result<Self>
     {
         let figment = Figment::new()
-            .merge(Toml::file_exact("config.toml"))  // file_exact: без поиска в родительских директориях
-            .merge(Toml::file("/config/config.toml"))
+            .merge(Toml::file_exact(LOCAL_FILE))  // file_exact: без поиска в родительских директориях
+            .merge(Toml::file(GLOBAL_FILE))
             .merge(Env::prefixed("APP_").split("__"));
         let configuration: Self = figment.extract()?;
         // второй проход по тем же данным только чтобы найти опечатки в ключах, ошибки уже проверены выше

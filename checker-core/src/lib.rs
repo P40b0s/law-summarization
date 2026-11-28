@@ -15,6 +15,7 @@ mod store;
 use std::{collections::HashSet, future::Future, sync::{Arc, Mutex}, time::Duration};
 
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use publication_core::{PortalService, PublicationDocumentCard};
@@ -84,6 +85,8 @@ pub enum CheckerEvent
     Report(CheckReportInfo),
     /// документ проверен повторно
     Rechecked(DocumentRecheckInfo),
+    /// отчет удален
+    Deleted(i64),
 }
 
 /// Результат запроса повторной проверки
@@ -109,12 +112,23 @@ pub enum Cancel
     Finished(ReportStatus),
 }
 
+/// Результат запроса удаления отчета
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delete
+{
+    Deleted,
+    NotFound,
+    /// отчет в очереди или выполняется, сначала его нужно отменить
+    Active(ReportStatus),
+}
+
 pub struct CheckerService<S: DocumentSource, T: PageModel>
 {
     source: Arc<S>,
     texts: Arc<T>,
     store: ReportStore,
-    configuration: CheckerConfiguration,
+    /// подбираемые параметры меняются без перезапуска ([`CheckerService::set_settings`]), чтение без блокировок
+    configuration: ArcSwap<CheckerConfiguration>,
     jobs: mpsc::Sender<Job>,
     events: broadcast::Sender<CheckerEvent>,
     /// документы (отчет, ЕО номер), которые сейчас проверяются повторно
@@ -138,7 +152,8 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         let (jobs, receiver) = mpsc::channel(JOB_QUEUE);
         let service = Arc::new(Self
         {
-            source, texts, store, configuration, jobs,
+            source, texts, store, jobs,
+            configuration: ArcSwap::from_pointee(configuration),
             events: broadcast::channel(EVENTS).0,
             cancel: watch::Sender::new(0),
             rechecking: Mutex::new(HashSet::new()),
@@ -146,7 +161,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         tokio::spawn(Arc::clone(&service).worker(receiver));
         // ротация отчетов не зависит от расписания проверок
         tokio::spawn(Arc::clone(&service).cleanup_daily());
-        if service.configuration.scheduled
+        if service.configuration.load().scheduled
         {
             tokio::spawn(Arc::clone(&service).schedule());
         }
@@ -166,9 +181,10 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             return Err(format!("Конец периода {} еще не наступил", to));
         }
         let days = (to - from).num_days() + 1;
-        if days > i64::from(self.configuration.max_period_days)
+        let max_period_days = self.configuration.load().max_period_days;
+        if days > i64::from(max_period_days)
         {
-            return Err(format!("Период {} дней больше допустимого ({} дней)", days, self.configuration.max_period_days));
+            return Err(format!("Период {} дней больше допустимого ({} дней)", days, max_period_days));
         }
         Ok(())
     }
@@ -177,6 +193,20 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     pub async fn run_manual(&self, from: NaiveDate, to: NaiveDate) -> anyhow::Result<i64>
     {
         self.enqueue(from, to, ReportTrigger::Manual).await
+    }
+
+    /// Текущие подбираемые параметры проверок
+    pub fn settings(&self) -> shared::CheckerSettings
+    {
+        self.configuration.load().settings()
+    }
+
+    /// Новые подбираемые параметры (уже проверенные). Применяются со следующего документа, документ, который
+    /// проверяется сейчас, досчитывается со старыми
+    pub fn set_settings(&self, settings: shared::CheckerSettings)
+    {
+        self.configuration.rcu(|current| current.with_settings(settings));
+        info!("Параметры проверок изменены: {:?}", settings);
     }
 
     /// Подписка на изменения отчетов и итоги повторных проверок
@@ -262,6 +292,23 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                 Cancel::Stopping
             }
             Some(status) => Cancel::Finished(status),
+        })
+    }
+
+    /// Удаление завершенного отчета (выполнен, неудачный, отменен) вместе с результатами. Отчет по расписанию
+    /// за день в пределах `retro_days` при следующем запуске расписания проверяется заново
+    pub async fn delete(&self, id: i64) -> anyhow::Result<Delete>
+    {
+        Ok(match self.store.delete_report(id).await?
+        {
+            None => Delete::NotFound,
+            Some(Err(status)) => Delete::Active(status),
+            Some(Ok(())) =>
+            {
+                info!("Отчет проверки {} удален", id);
+                let _ = self.events.send(CheckerEvent::Deleted(id));
+                Delete::Deleted
+            }
         })
     }
 
@@ -372,8 +419,9 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             anyhow::bail!("Не удалось получить документы за {}", failed_days.join(", "));
         }
-        info!("Отчет проверки {}: {} документов с {} по {}", job.report_id, documents.len(), job.from, job.to);
-        self.publish(self.store.set_documents(job.report_id, documents.len()).await?);
+        let pages: u64 = documents.iter().map(|d| u64::from(d.pages_count)).sum();
+        info!("Отчет проверки {}: {} документов ({} страниц) с {} по {}", job.report_id, documents.len(), pages, job.from, job.to);
+        self.publish(self.store.set_documents(job.report_id, documents.len(), pages).await?);
         for card in &documents
         {
             let outcomes = self.check_document(card, false).await;
@@ -389,7 +437,8 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     /// `fresh` - текст страниц распознается заново, без кэша
     async fn check_document(&self, card: &PublicationDocumentCard, fresh: bool) -> Vec<Outcome>
     {
-        let cfg = &self.configuration;
+        // снимок: параметры не меняются посреди проверки документа
+        let cfg = self.configuration.load_full();
         // пустые страницы - сеть и CPU, наименование - модель: выполняются одновременно
         let blank = async
         {
@@ -414,7 +463,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         loop
         {
             self.enqueue_missing_days().await;
-            let wait = until_next(Local::now().naive_local(), self.configuration.run_at);
+            let wait = until_next(Local::now().naive_local(), self.configuration.load().run_at);
             info!("Следующая проверка документов по расписанию через {} мин", wait.as_secs() / 60);
             tokio::time::sleep(wait).await;
         }
@@ -424,7 +473,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     async fn enqueue_missing_days(&self)
     {
         let today = Local::now().date_naive();
-        let from = today - Days::new(self.configuration.retro_days);
+        let from = today - Days::new(self.configuration.load().retro_days);
         for day in from.iter_days().take_while(|d| *d < today)
         {
             match self.store.has_scheduled(day).await
@@ -456,10 +505,11 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
 
     async fn cleanup(&self)
     {
-        match self.store.delete_older_than(self.configuration.report_days).await
+        let report_days = self.configuration.load().report_days;
+        match self.store.delete_older_than(report_days).await
         {
             Ok(0) => (),
-            Ok(deleted) => info!("Удалено {} отчетов проверок старше {} дней", deleted, self.configuration.report_days),
+            Ok(deleted) => info!("Удалено {} отчетов проверок старше {} дней", deleted, report_days),
             Err(e) => error!("Ошибка удаления старых отчетов проверок: {:#}", e),
         }
     }

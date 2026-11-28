@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS check_reports (
     documents INTEGER NOT NULL DEFAULT 0,
     processed INTEGER NOT NULL DEFAULT 0,
     problems INTEGER NOT NULL DEFAULT 0,
-    error TEXT
+    error TEXT,
+    pages INTEGER NOT NULL DEFAULT 0,
+    pages_processed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS check_reports_created_at ON check_reports(created_at);
 CREATE INDEX IF NOT EXISTS check_reports_schedule ON check_reports(trigger, date_from);
@@ -47,7 +49,7 @@ COMMIT;";
 /// колонки отчета, через macro чтобы SQL оставался статической строкой
 macro_rules! report_columns
 {
-    () => { "id, created_at, finished_at, date_from, date_to, trigger, status, documents, processed, problems, error" };
+    () => { "id, created_at, finished_at, date_from, date_to, trigger, status, documents, processed, problems, error, pages, pages_processed" };
 }
 
 pub struct ReportStore
@@ -77,6 +79,7 @@ impl ReportStore
     pub async fn with_pool(pool: SqlitePool) -> Result<Self>
     {
         sqlx::raw_sql(SCHEMA).execute(&pool).await.context("Не удалось создать таблицы отчетов проверок")?;
+        migrate(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -136,10 +139,12 @@ impl ReportStore
             .transpose()
     }
 
-    pub async fn set_documents(&self, id: i64, documents: usize) -> Result<CheckReportInfo>
+    /// Найденные документы и сумма их страниц
+    pub async fn set_documents(&self, id: i64, documents: usize, pages: u64) -> Result<CheckReportInfo>
     {
-        let row = sqlx::query(concat!("UPDATE check_reports SET documents = ? WHERE id = ? RETURNING ", report_columns!()))
+        let row = sqlx::query(concat!("UPDATE check_reports SET documents = ?, pages = ? WHERE id = ? RETURNING ", report_columns!()))
             .bind(documents as i64)
+            .bind(pages as i64)
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -153,8 +158,10 @@ impl ReportStore
         let mut tx = self.pool.begin().await?;
         insert_results(&mut tx, id, card, outcomes).await?;
         let problem = i64::from(outcomes.iter().any(Outcome::is_problem));
-        let row = sqlx::query(concat!("UPDATE check_reports SET processed = processed + 1, problems = problems + ? WHERE id = ? RETURNING ", report_columns!()))
+        let row = sqlx::query(concat!("UPDATE check_reports SET processed = processed + 1, problems = problems + ?, \
+            pages_processed = pages_processed + ? WHERE id = ? RETURNING ", report_columns!()))
             .bind(problem)
+            .bind(card.pages_count)
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -254,6 +261,32 @@ impl ReportStore
         Ok(deleted)
     }
 
+    /// Удаляет завершенный отчет вместе с результатами. `None` - отчета нет, `Some(status)` - отчет еще
+    /// выполняется или в очереди и не удален. Проверка статуса и удаление - одним запросом, без гонки с воркером
+    pub async fn delete_report(&self, id: i64) -> Result<Option<Result<(), ReportStatus>>>
+    {
+        let mut tx = self.pool.begin().await?;
+        let deleted = sqlx::query("DELETE FROM check_reports WHERE id = ? AND status NOT IN (?, ?)")
+            .bind(id)
+            .bind(ReportStatus::Queued.as_str())
+            .bind(ReportStatus::Running.as_str())
+            .execute(&mut *tx)
+            .await
+            .context("Не удалось удалить отчет проверки")?
+            .rows_affected();
+        if deleted == 0
+        {
+            drop(tx);
+            return self.status(id).await.map(|status| status.map(Err));
+        }
+        sqlx::query("DELETE FROM check_results WHERE report_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await.context("Не удалось удалить результаты отчета проверки")?;
+        Ok(Some(Ok(())))
+    }
+
     /// Все отчеты, новые сверху
     pub async fn reports(&self) -> Result<Vec<CheckReportInfo>>
     {
@@ -285,6 +318,28 @@ impl ReportStore
             .collect::<Result<_>>()?;
         Ok(Some((report, results)))
     }
+}
+
+/// Колонки, которых нет в базах старых версий
+async fn migrate(pool: &SqlitePool) -> Result<()>
+{
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('check_reports')")
+        .fetch_all(pool)
+        .await
+        .context("Не удалось прочитать структуру check_reports")?;
+    let migrations = [
+        ("pages", "ALTER TABLE check_reports ADD COLUMN pages INTEGER NOT NULL DEFAULT 0"),
+        ("pages_processed", "ALTER TABLE check_reports ADD COLUMN pages_processed INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (column, sql) in migrations
+    {
+        if !columns.iter().any(|c| c == column)
+        {
+            tracing::warn!("Миграция базы отчетов проверок: добавление колонки `{}`", column);
+            sqlx::query(sql).execute(pool).await.with_context(|| format!("Не удалось добавить колонку `{}`", column))?;
+        }
+    }
+    Ok(())
 }
 
 async fn insert_results(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<()>
@@ -323,6 +378,8 @@ fn report_from_row(row: &SqliteRow) -> Result<CheckReportInfo>
         processed: row.try_get("processed")?,
         problems: row.try_get("problems")?,
         error: row.try_get("error")?,
+        pages: row.try_get::<i64, _>("pages")? as u64,
+        pages_processed: row.try_get::<i64, _>("pages_processed")? as u64,
     })
 }
 
@@ -396,12 +453,13 @@ mod tests
         assert!(store.has_scheduled(day).await.unwrap());
         assert_eq!(store.claim(id).await.unwrap().unwrap().status, ReportStatus::Running);
         assert!(store.claim(id).await.unwrap().is_none(), "отчет берется из очереди один раз");
-        store.set_documents(id, 2).await.unwrap();
+        store.set_documents(id, 2, 6).await.unwrap();
         let blank = Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, Some("Пустые страницы: 2".to_owned()),
             Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
         store.save_results(id, &card("1"), &[blank]).await.unwrap();
         let progress = store.save_results(id, &card("2"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None, None)]).await.unwrap();
         assert_eq!((progress.documents, progress.processed, progress.problems), (2, 2, 1));
+        assert_eq!((progress.pages, progress.pages_processed), (6, 6));
         assert_eq!(store.finish(id, ReportStatus::Done, None).await.unwrap().status, ReportStatus::Done);
 
         let (report, results) = store.report(id).await.unwrap().unwrap();
@@ -459,5 +517,39 @@ mod tests
         assert_eq!(store.status(id).await.unwrap(), Some(ReportStatus::Cancelled));
         assert_eq!(store.status(id + 1).await.unwrap(), None);
         assert!(store.has_scheduled(day).await.unwrap(), "отмененная оператором проверка по расписанию не повторяется");
+    }
+
+    #[tokio::test]
+    async fn migrates_reports_without_pages()
+    {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE check_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, finished_at INTEGER, \
+            date_from TEXT NOT NULL, date_to TEXT NOT NULL, trigger TEXT NOT NULL, status TEXT NOT NULL, documents INTEGER NOT NULL DEFAULT 0, \
+            processed INTEGER NOT NULL DEFAULT 0, problems INTEGER NOT NULL DEFAULT 0, error TEXT); \
+            INSERT INTO check_reports (created_at, date_from, date_to, trigger, status) VALUES (0, '2026-11-20', '2026-11-20', 'manual', 'done');")
+            .execute(&pool).await.unwrap();
+        let store = ReportStore::with_pool(pool).await.unwrap();
+        let reports = store.reports().await.unwrap();
+        assert_eq!((reports[0].pages, reports[0].pages_processed), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn delete_finished_report_only()
+    {
+        let store = store().await;
+        let day = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
+        let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+        assert_eq!(store.delete_report(id).await.unwrap(), Some(Err(ReportStatus::Queued)));
+        store.claim(id).await.unwrap();
+        assert_eq!(store.delete_report(id).await.unwrap(), Some(Err(ReportStatus::Running)));
+        store.save_results(id, &card("1"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None, None)]).await.unwrap();
+        store.finish(id, ReportStatus::Done, None).await.unwrap();
+
+        assert_eq!(store.delete_report(id).await.unwrap(), Some(Ok(())));
+        assert!(store.report(id).await.unwrap().is_none());
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_results").fetch_one(&store.pool).await.unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(store.delete_report(id).await.unwrap(), None);
+        assert!(!store.has_scheduled(day).await.unwrap(), "удаленный отчет по расписанию проверяется заново");
     }
 }

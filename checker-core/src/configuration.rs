@@ -1,5 +1,7 @@
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
+/// подбираемые параметры проверок общие с клиентом (меняются через API без перезапуска)
+pub use shared::{BlankPageSettings as BlankPageConfiguration, CheckerSettings, TitleSettings as TitleConfiguration};
 
 /// `[checker]` - проверки документов
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -24,47 +26,6 @@ pub struct CheckerConfiguration
     pub title: TitleConfiguration,
 }
 
-/// `[checker.title]` - наименование из карточки против первой страницы (номер и дата не сравниваются).
-/// Страница распознается моделью с низким приоритетом (ждет суммаризацию), результат идет в кэш страниц
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(default)]
-pub struct TitleConfiguration
-{
-    pub enabled: bool,
-    /// диапазон `[от, до)` похожести (0..1) наименования на самый похожий фрагмент первой страницы, в котором
-    /// результат `warning` (с отличающимися фрагментами); не ниже верхней границы - `passed`,
-    /// ниже нижней - `failed` (наименование на странице не найдено)
-    pub warning_similarity: [f32; 2],
-    /// для `warning` - второе мнение модели по изображению первой страницы: совпадает - `passed`,
-    /// не совпадает - `failed`, ответ не получен - остается `warning`
-    pub model_second_opinion: bool,
-}
-
-impl Default for TitleConfiguration
-{
-    fn default() -> Self
-    {
-        Self { enabled: true, warning_similarity: [0.75, 0.9], model_second_opinion: true }
-    }
-}
-
-/// `[checker.blank_page]` - определение пустой страницы без ИИ, по доле темных пикселей
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
-#[serde(default)]
-pub struct BlankPageConfiguration
-{
-    /// пиксель темнее (яркость 0-255) считается "чернилами"
-    pub ink_threshold: u8,
-    /// страница пустая, если доля чернил меньше (0.0002 = 0.02% площади)
-    pub min_ink_ratio: f32,
-    /// поля страницы, которые не учитываются (номер страницы, следы сканирования по краям), % от размера
-    pub margin_percent: u8,
-    /// страница с одним номером (или другой мелкой отметкой) тоже пустая: все темные пиксели умещаются
-    /// в рамку не больше этой ширины и высоты, % от размера страницы. 0 - правило отключено
-    pub mark_max_width_percent: f32,
-    pub mark_max_height_percent: f32,
-}
-
 impl Default for CheckerConfiguration
 {
     fn default() -> Self
@@ -84,21 +45,6 @@ impl Default for CheckerConfiguration
     }
 }
 
-impl Default for BlankPageConfiguration
-{
-    fn default() -> Self
-    {
-        Self
-        {
-            ink_threshold: 128,
-            min_ink_ratio: 0.0002,
-            margin_percent: 5,
-            mark_max_width_percent: 8.0,
-            mark_max_height_percent: 3.0,
-        }
-    }
-}
-
 impl CheckerConfiguration
 {
     /// Проверка значений, которые нельзя выразить типами, ошибки добавляются в `errors`
@@ -109,15 +55,19 @@ impl CheckerConfiguration
         check(self.report_days > 0, "checker.report_days должен быть больше 0");
         check(self.max_period_days > 0, "checker.max_period_days должен быть больше 0");
         check(self.download_parallel > 0, "checker.download_parallel должен быть больше 0");
-        check(self.max_pages > 0, "checker.max_pages должен быть больше 0");
-        check(self.blank_page.ink_threshold > 0, "checker.blank_page.ink_threshold должен быть больше 0");
-        check((0.0..1.0).contains(&self.blank_page.min_ink_ratio), "checker.blank_page.min_ink_ratio должен быть от 0 до 1");
-        check(self.blank_page.margin_percent < 50, "checker.blank_page.margin_percent должен быть меньше 50");
-        check((0.0..=100.0).contains(&self.blank_page.mark_max_width_percent), "checker.blank_page.mark_max_width_percent должен быть от 0 до 100");
-        let [from, to] = self.title.warning_similarity;
-        check((0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) && from <= to,
-            "checker.title.warning_similarity должен быть [от, до], 0 <= от <= до <= 1");
-        check((0.0..=100.0).contains(&self.blank_page.mark_max_height_percent), "checker.blank_page.mark_max_height_percent должен быть от 0 до 100");
+        self.settings().validate(errors);
+    }
+
+    /// Подбираемые параметры проверок
+    pub fn settings(&self) -> CheckerSettings
+    {
+        CheckerSettings { max_pages: self.max_pages, blank_page: self.blank_page, title: self.title }
+    }
+
+    /// Заменяет подбираемые параметры, остальное (расписание, сроки хранения) не меняется
+    pub fn with_settings(&self, settings: CheckerSettings) -> Self
+    {
+        Self { max_pages: settings.max_pages, blank_page: settings.blank_page, title: settings.title, ..self.clone() }
     }
 }
 

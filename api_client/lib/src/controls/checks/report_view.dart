@@ -30,7 +30,9 @@ class ReportView extends StatelessWidget
           child: Column(
             children: [
               _header(context, report, provider),
-              Divider(color: Theme.of(context).colorScheme.primary, thickness: 2, indent: 20, endIndent: 20, height: 4),
+              //у выполняемой проверки шапку отделяет прогресс
+              if (report.status != ReportStatus.running)
+                Divider(color: Theme.of(context).colorScheme.primary, thickness: 2, indent: 20, endIndent: 20, height: 4),
               Expanded(
                 child: !provider.resultsLoaded
                   ? const Center(child: CircularProgressIndicator())
@@ -55,17 +57,20 @@ class ReportView extends StatelessWidget
   {
     final service = context.appServices.checksService;
     final finished = report.finishedAt;
-    final lines = <String>[
-      '${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}. '
-        'Проверено ${report.processed} из ${report.documents}, документов с проблемами: ${report.problems}',
-      'Запущена ${formatDateTime(report.createdAt)}${finished == null ? '' : ', завершена ${formatDateTime(finished)}'}',
-    ];
+    final started = 'Запущена ${formatDateTime(report.createdAt)}${finished == null ? '' : ', завершена ${formatDateTime(finished)}'}';
     return Column(
       children: [
         ListTile(
           leading: reportStatusIcon(report),
           title: Text('Проверка документов за ${reportPeriod(report)}', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w500)),
-          subtitle: Text(lines.join('\n'), style: const TextStyle(fontSize: 15)),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}. $started', style: const TextStyle(fontSize: 15)),
+              const SizedBox(height: 8),
+              ReportStats(report: report),
+            ],
+          ),
           isThreeLine: true,
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
@@ -81,7 +86,7 @@ class ReportView extends StatelessWidget
             child: Text(report.error!, style: const TextStyle(color: Colors.red, fontSize: 15)),
           ),
         if (report.status == ReportStatus.running)
-          LinearProgressIndicator(value: report.documents == 0 ? null : report.processed / report.documents),
+          ReportProgress(report: report),
       ],
     );
   }

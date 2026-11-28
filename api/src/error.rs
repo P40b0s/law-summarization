@@ -23,6 +23,18 @@ pub enum AppError
     AnyhowError(#[from] anyhow::Error),
 }
 
+impl From<crate::settings::SaveError> for AppError
+{
+    fn from(value: crate::settings::SaveError) -> Self
+    {
+        match value
+        {
+            crate::settings::SaveError::Invalid(_) => Self::BadRequest(value.to_string()),
+            crate::settings::SaveError::Failed(e) => Self::AnyhowError(e),
+        }
+    }
+}
+
 impl serde::Serialize for AppError 
 {
 	fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>

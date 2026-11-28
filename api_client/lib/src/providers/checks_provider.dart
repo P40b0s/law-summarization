@@ -94,6 +94,22 @@ class ChecksProvider extends ChangeNotifier
     return previous;
   }
 
+  ///Отчет удален: убирается из списка, выбор и результаты сбрасываются
+  void remove(int id)
+  {
+    final before = _reports.length;
+    _reports = _reports.where((r) => r.id != id).toList();
+    if (_selectedId == id)
+    {
+      _selectedId = null;
+      _selectedDocument = null;
+      _documents = [];
+      _documentsReportId = null;
+    }
+    _rechecking.removeWhere((key) => key.startsWith('$id/'));
+    if (before != _reports.length || _selectedId == null) notifyListeners();
+  }
+
   void select(int id)
   {
     if (_selectedId == id) return;

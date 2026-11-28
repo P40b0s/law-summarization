@@ -59,6 +59,101 @@ pub struct CancelCheckRequest
     pub id: i64,
 }
 
+#[derive(Deserialize, DartSignal)]
+pub struct CheckerSettingsRequest {}
+
+/// Подбираемые параметры проверок: ответ на запрос и на сохранение (`saved`)
+#[derive(Serialize, RustSignal)]
+pub struct CheckerSettingsResponse
+{
+    pub settings: CheckerSettings,
+    /// ответ на сохранение: параметры применены и записаны в config.toml
+    pub saved: bool,
+}
+
+/// Сохранение параметров, ответ [`CheckerSettingsResponse`] с `saved`, отказ - ошибка
+#[derive(Deserialize, DartSignal)]
+pub struct SaveCheckerSettingsRequest
+{
+    pub settings: CheckerSettings,
+}
+
+/// `shared::CheckerSettings` в плоском виде для экрана, проценты и доли как есть
+#[derive(Serialize, Deserialize, SignalPiece)]
+pub struct CheckerSettings
+{
+    pub max_pages: u32,
+    pub ink_threshold: u8,
+    pub min_ink_ratio: f32,
+    pub margin_percent: u8,
+    pub mark_max_width_percent: f32,
+    pub mark_max_height_percent: f32,
+    pub title_enabled: bool,
+    /// ниже - `failed`
+    pub warning_from: f32,
+    /// не ниже - `passed`
+    pub warning_to: f32,
+    pub model_second_opinion: bool,
+}
+impl From<shared::CheckerSettings> for CheckerSettings
+{
+    fn from(value: shared::CheckerSettings) -> Self
+    {
+        let (blank, title) = (value.blank_page, value.title);
+        Self
+        {
+            max_pages: value.max_pages,
+            ink_threshold: blank.ink_threshold,
+            min_ink_ratio: blank.min_ink_ratio,
+            margin_percent: blank.margin_percent,
+            mark_max_width_percent: blank.mark_max_width_percent,
+            mark_max_height_percent: blank.mark_max_height_percent,
+            title_enabled: title.enabled,
+            warning_from: title.warning_similarity[0],
+            warning_to: title.warning_similarity[1],
+            model_second_opinion: title.model_second_opinion,
+        }
+    }
+}
+impl From<CheckerSettings> for shared::CheckerSettings
+{
+    fn from(value: CheckerSettings) -> Self
+    {
+        Self
+        {
+            max_pages: value.max_pages,
+            blank_page: shared::BlankPageSettings
+            {
+                ink_threshold: value.ink_threshold,
+                min_ink_ratio: value.min_ink_ratio,
+                margin_percent: value.margin_percent,
+                mark_max_width_percent: value.mark_max_width_percent,
+                mark_max_height_percent: value.mark_max_height_percent,
+            },
+            title: shared::TitleSettings
+            {
+                enabled: value.title_enabled,
+                warning_similarity: [value.warning_from, value.warning_to],
+                model_second_opinion: value.model_second_opinion,
+            },
+        }
+    }
+}
+
+/// Удаление завершенного отчета, итог приходит [`CheckReportDeleted`]
+#[derive(Deserialize, DartSignal)]
+pub struct DeleteCheckReportRequest
+{
+    pub id: i64,
+}
+
+/// Отчет удален (из SSE)
+#[derive(Serialize, RustSignal)]
+pub struct CheckReportDeleted
+{
+    pub id: i64,
+}
+
 /// Повторная проверка документа из отчета (заново с портала и без кэша распознавания)
 #[derive(Deserialize, DartSignal)]
 pub struct RecheckDocumentRequest
@@ -108,6 +203,9 @@ pub struct CheckReport
     pub processed: u32,
     pub problems: u32,
     pub error: Option<String>,
+    /// страниц во всех документах, 0 - отчет старой версии (не считалось)
+    pub pages: u32,
+    pub pages_processed: u32,
 }
 impl From<shared::CheckReportInfo> for CheckReport
 {
@@ -126,6 +224,9 @@ impl From<shared::CheckReportInfo> for CheckReport
             processed: value.processed,
             problems: value.problems,
             error: value.error,
+            // u64 в Dart - отдельный тип Uint64, столько страниц не бывает
+            pages: u32::try_from(value.pages).unwrap_or(u32::MAX),
+            pages_processed: u32::try_from(value.pages_processed).unwrap_or(u32::MAX),
         }
     }
 }

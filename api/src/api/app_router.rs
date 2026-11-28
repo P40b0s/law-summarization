@@ -1,8 +1,8 @@
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
-use checker_core::{Cancel, CheckerEvent, Recheck};
-use shared::{routes, CalendarRequest, CancelCheckRequest, CheckReportRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
+use checker_core::{Cancel, Delete, CheckerEvent, Recheck};
+use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, CheckReportRequest, DeleteCheckReportRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, state::AppState};
@@ -20,6 +20,9 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_REPORT, post(get_check_report))
         .route(routes::CHECKS_CANCEL, post(cancel_check))
         .route(routes::CHECKS_RECHECK, post(recheck_document))
+        .route(routes::CHECKS_DELETE, post(delete_check_report))
+        .route(routes::CHECKS_SETTINGS, get(get_checker_settings))
+        .route(routes::CHECKS_SETTINGS_SAVE, post(save_checker_settings))
         .with_state(app_state)
 }
 
@@ -125,6 +128,34 @@ pub async fn cancel_check(
     }
 }
 
+pub async fn get_checker_settings(State(app_state): State<Arc<AppState>>) -> Json<CheckerSettings>
+{
+    Json(app_state.settings_service.checker())
+}
+
+/// Подбираемые параметры проверок: применяются со следующего документа и сохраняются в config.toml
+pub async fn save_checker_settings(
+    State(app_state): State<Arc<AppState>>,
+    Json(settings): Json<CheckerSettings>)
+-> Result<Json<CheckerSettings>, AppError>
+{
+    Ok(Json(app_state.settings_service.save_checker(settings).await?))
+}
+
+/// Удаление завершенного отчета, клиенты узнают событием `CheckReportDeleted`
+pub async fn delete_check_report(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<DeleteCheckReportRequest>)
+-> Result<Response<Body>, AppError>
+{
+    match app_state.checker_service.delete(req.id).await?
+    {
+        Delete::Deleted => Ok(StatusCode::NO_CONTENT.into_response()),
+        Delete::NotFound => Err(AppError::NotFound(format!("отчет проверки {}", req.id))),
+        Delete::Active(status) => Err(AppError::BadRequest(format!("отчет проверки {} еще не завершен ({}), сначала отмените его", req.id, status.as_str()))),
+    }
+}
+
 /// Повторная проверка документа из отчета, итог приходит событием `DocumentRechecked`
 pub async fn recheck_document(
     State(app_state): State<Arc<AppState>>,
@@ -153,6 +184,7 @@ async fn sse_handler(
         {
             CheckerEvent::Report(report) => SseMessage::CheckReportUpdate { report },
             CheckerEvent::Rechecked(recheck) => SseMessage::DocumentRechecked { recheck },
+            CheckerEvent::Deleted(id) => SseMessage::CheckReportDeleted { id },
         }));
     let stream = summarization.merge(checks).map(|sse_message|
     {

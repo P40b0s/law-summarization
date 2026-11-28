@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{CancelCheckRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{CancelCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -30,6 +30,9 @@ impl ServicesActor
     owned_tasks.spawn(Self::listen::<CheckReportRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<CancelCheckRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<RecheckDocumentRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<DeleteCheckReportRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<CheckerSettingsRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<SaveCheckerSettingsRequest>(self_addr.clone()));
     let events_client = Arc::clone(&client);
     spawn(async move {events_client.events_handler().await});
     Self 
@@ -253,6 +256,56 @@ impl Notifiable<CancelCheckRequest> for ServicesActor
     spawn(async move
     {
       if let Err(e) = client.cancel_check(&shared::CancelCheckRequest { id: msg.id }).await
+      {
+        send_error(e);
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<CheckerSettingsRequest> for ServicesActor
+{
+  async fn notify(&mut self, _: CheckerSettingsRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      match client.checker_settings().await
+      {
+        Ok(settings) => CheckerSettingsResponse { settings: settings.into(), saved: false }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<SaveCheckerSettingsRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: SaveCheckerSettingsRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      match client.save_checker_settings(&msg.settings.into()).await
+      {
+        Ok(settings) => CheckerSettingsResponse { settings: settings.into(), saved: true }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<DeleteCheckReportRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: DeleteCheckReportRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      if let Err(e) = client.delete_check_report(&shared::DeleteCheckReportRequest { id: msg.id }).await
       {
         send_error(e);
       }

@@ -115,6 +115,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+ "toml_edit",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
@@ -512,6 +513,7 @@ name = "checker-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "bytes",
  "chrono",
  "futures",

@@ -147,6 +147,12 @@ pub struct CheckReportInfo
     /// документов, у которых хотя бы одна проверка не `passed`/`skipped`
     pub problems: u32,
     pub error: Option<String>,
+    /// страниц во всех найденных документах (0 - отчет старой версии)
+    #[serde(default)]
+    pub pages: u64,
+    /// страниц в проверенных документах
+    #[serde(default)]
+    pub pages_processed: u64,
 }
 
 /// Результат одной проверки одного документа
@@ -196,6 +202,14 @@ pub struct CancelCheckRequest
     pub id: i64,
 }
 
+/// Удаление завершенного отчета вместе с результатами, всем клиентам приходит событие
+/// [`SseMessage::CheckReportDeleted`](crate::SseMessage::CheckReportDeleted)
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DeleteCheckReportRequest
+{
+    pub id: i64,
+}
+
 /// Повторная проверка документа из отчета: карточка заново берется с портала, страницы заново скачиваются
 /// и распознаются (без кэша). Результаты документа в отчете заменяются, итог приходит событием
 /// [`SseMessage::DocumentRechecked`](crate::SseMessage::DocumentRechecked)
@@ -224,4 +238,89 @@ pub struct CheckReportResponse
 {
     pub report: CheckReportInfo,
     pub results: Vec<CheckResult>,
+}
+
+/// Подбираемые параметры проверок (`[checker]`): меняются через API без перезапуска и сохраняются в config.toml
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+pub struct CheckerSettings
+{
+    /// у документов длиннее пустые страницы не ищутся (`skipped`), наименование проверяется
+    pub max_pages: u32,
+    pub blank_page: BlankPageSettings,
+    pub title: TitleSettings,
+}
+
+/// `[checker.blank_page]` - определение пустой страницы без ИИ, по доле темных пикселей
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct BlankPageSettings
+{
+    /// пиксель темнее (яркость 0-255) считается "чернилами"
+    pub ink_threshold: u8,
+    /// страница пустая, если доля чернил меньше (0.0002 = 0.02% площади)
+    pub min_ink_ratio: f32,
+    /// поля страницы, которые не учитываются (номер страницы, следы сканирования по краям), % от размера
+    pub margin_percent: u8,
+    /// страница с одним номером (или другой мелкой отметкой) тоже пустая: все темные пиксели умещаются
+    /// в рамку не больше этой ширины и высоты, % от размера страницы. 0 - правило отключено
+    pub mark_max_width_percent: f32,
+    pub mark_max_height_percent: f32,
+}
+
+impl Default for BlankPageSettings
+{
+    fn default() -> Self
+    {
+        Self
+        {
+            ink_threshold: 128,
+            min_ink_ratio: 0.0002,
+            margin_percent: 5,
+            mark_max_width_percent: 8.0,
+            mark_max_height_percent: 3.0,
+        }
+    }
+}
+
+/// `[checker.title]` - наименование из карточки против первой страницы (номер и дата не сравниваются).
+/// Страница распознается моделью с низким приоритетом (ждет суммаризацию), результат идет в кэш страниц
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct TitleSettings
+{
+    pub enabled: bool,
+    /// диапазон `[от, до)` похожести (0..1) наименования на самый похожий фрагмент первой страницы, в котором
+    /// результат `warning` (с отличающимися фрагментами); не ниже верхней границы - `passed`,
+    /// ниже нижней - `failed` (наименование на странице не найдено)
+    pub warning_similarity: [f32; 2],
+    /// для `warning` - второе мнение модели по изображению первой страницы: совпадает - `passed`,
+    /// не совпадает - `failed`, ответ не получен - остается `warning`
+    pub model_second_opinion: bool,
+}
+
+impl Default for TitleSettings
+{
+    fn default() -> Self
+    {
+        Self { enabled: true, warning_similarity: [0.75, 0.9], model_second_opinion: true }
+    }
+}
+
+impl CheckerSettings
+{
+    /// Проверка значений, ошибки добавляются в `errors` (имена параметров как в config.toml)
+    pub fn validate(&self, errors: &mut Vec<String>)
+    {
+        let mut check = |ok: bool, message: &str| if !ok { errors.push(message.to_owned()) };
+        let blank = &self.blank_page;
+        check(self.max_pages > 0, "checker.max_pages должен быть больше 0");
+        check(blank.ink_threshold > 0, "checker.blank_page.ink_threshold должен быть больше 0");
+        check((0.0..1.0).contains(&blank.min_ink_ratio), "checker.blank_page.min_ink_ratio должен быть от 0 до 1");
+        check(blank.margin_percent < 50, "checker.blank_page.margin_percent должен быть меньше 50");
+        check((0.0..=100.0).contains(&blank.mark_max_width_percent), "checker.blank_page.mark_max_width_percent должен быть от 0 до 100");
+        check((0.0..=100.0).contains(&blank.mark_max_height_percent), "checker.blank_page.mark_max_height_percent должен быть от 0 до 100");
+        let [from, to] = self.title.warning_similarity;
+        check((0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) && from <= to,
+            "checker.title.warning_similarity должен быть [от, до], 0 <= от <= до <= 1");
+    }
 }
