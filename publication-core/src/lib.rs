@@ -5,7 +5,7 @@ mod configuration;
 mod service;
 
 pub use configuration::{PublicationConfiguration, SignatoryFilter, test_configuration};
-pub use publication_client::{PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient};
+pub use publication_client::{DocumentType, PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient, SignatoryAuthority};
 pub use service::PublicationService;
 
 /// Сервис портала на reqwest-клиенте, его используют все подсервисы

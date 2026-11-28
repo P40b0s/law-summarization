@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{DocumentTypesRequest, DocumentTypesResponse, SaveSignatoriesRequest, SignatoriesRequest, SignatoriesResponse, SignatoryDirectoryRequest, SignatoryDirectoryResponse, CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -32,6 +32,10 @@ impl ServicesActor
     owned_tasks.spawn(Self::listen::<RecheckDocumentRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<DeleteCheckReportRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<ResumeCheckRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<SignatoriesRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<SaveSignatoriesRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<SignatoryDirectoryRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<DocumentTypesRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<CheckerSettingsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<SaveCheckerSettingsRequest>(self_addr.clone()));
     let events_client = Arc::clone(&client);
@@ -292,6 +296,76 @@ impl Notifiable<SaveCheckerSettingsRequest> for ServicesActor
       match client.save_checker_settings(&msg.settings.into()).await
       {
         Ok(settings) => CheckerSettingsResponse { settings: settings.into(), saved: true }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<SignatoriesRequest> for ServicesActor
+{
+  async fn notify(&mut self, _: SignatoriesRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      match client.signatories().await
+      {
+        Ok(s) => SignatoriesResponse { signatories: s.signatories.into_iter().map(Into::into).collect(), saved: false }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<SaveSignatoriesRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: SaveSignatoriesRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      let req = shared::SignatoriesSettings { signatories: msg.signatories.into_iter().map(Into::into).collect() };
+      match client.save_signatories(&req).await
+      {
+        Ok(s) => SignatoriesResponse { signatories: s.signatories.into_iter().map(Into::into).collect(), saved: true }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<SignatoryDirectoryRequest> for ServicesActor
+{
+  async fn notify(&mut self, _: SignatoryDirectoryRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      match client.directory_signatories().await
+      {
+        Ok(items) => SignatoryDirectoryResponse { items: items.into_iter().map(Into::into).collect() }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<DocumentTypesRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: DocumentTypesRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      let signatory_id = msg.signatory_id;
+      match client.directory_document_types(&shared::DocumentTypesRequest { signatory_id: signatory_id.clone() }).await
+      {
+        Ok(items) => DocumentTypesResponse { signatory_id, items: items.into_iter().map(Into::into).collect() }.send_signal_to_dart(),
         Err(e) => send_error(e),
       }
     });

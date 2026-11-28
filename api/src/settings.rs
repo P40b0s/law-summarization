@@ -1,13 +1,15 @@
-//! Подбираемые параметры проверок: чтение, применение без перезапуска и сохранение в config.toml.
-//! Файл правится через `toml_edit`: комментарии и остальные параметры остаются как были
+//! Параметры, которые меняются из клиента: подбираемые параметры проверок и подписанты суммаризации.
+//! Применяются без перезапуска и сохраняются в config.toml через `toml_edit`: комментарии и остальные
+//! параметры остаются как были
 
 use std::{path::{Path, PathBuf}, sync::Arc};
 
 use anyhow::Context;
 use checker_core::CheckerService;
-use publication_core::PortalService;
-use shared::CheckerSettings;
-use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
+use publication_core::{PortalService, SignatoryFilter};
+use shared::{CheckerSettings, NamedItem, SignatoriesSettings, SignatorySettings};
+use summarization_core::SummarizationService;
+use toml_edit::{Array, DocumentMut, InlineTable, Item, TableLike, Value};
 use tracing::{info, warn};
 
 use crate::{adapters::RecognizedPages, configuration};
@@ -15,6 +17,8 @@ use crate::{adapters::RecognizedPages, configuration};
 pub struct SettingsService
 {
     checker: Arc<CheckerService<PortalService, RecognizedPages>>,
+    publication: Arc<PortalService>,
+    summarization: Arc<SummarizationService>,
     /// файл, в который сохраняются параметры: тот, что читается последним (у него приоритет)
     path: PathBuf,
     /// сохранения по очереди: файл читается, правится и пишется целиком
@@ -33,9 +37,9 @@ pub enum SaveError
 
 impl SettingsService
 {
-    pub fn new(checker: Arc<CheckerService<PortalService, RecognizedPages>>) -> Self
+    pub fn new(checker: Arc<CheckerService<PortalService, RecognizedPages>>, publication: Arc<PortalService>, summarization: Arc<SummarizationService>) -> Self
     {
-        Self { checker, path: configuration::writable_file(), save: tokio::sync::Mutex::new(()) }
+        Self { checker, publication, summarization, path: configuration::writable_file(), save: tokio::sync::Mutex::new(()) }
     }
 
     pub fn checker(&self) -> CheckerSettings
@@ -53,21 +57,159 @@ impl SettingsService
         {
             return Err(SaveError::Invalid(errors));
         }
+        self.edit_file(|document| write_checker(document, &settings)).await?;
+        self.checker.set_settings(settings);
+        info!("Параметры проверок сохранены в {}", self.path.display());
+        warn_env_overrides("APP_CHECKER__");
+        Ok(settings)
+    }
+
+    /// Подписанты суммаризации с наименованиями из справочника портала
+    pub async fn signatories(&self) -> SignatoriesSettings
+    {
+        let filters = self.publication.signatories();
+        self.named(&filters).await
+    }
+
+    /// Проверяет по справочнику, сохраняет в файл, применяет и запускает внеочередную проверку за `retro_days`:
+    /// документы добавленных подписантов за прошедшие дни обрабатываются сразу, а не только с сегодняшнего
+    pub async fn save_signatories(&self, settings: SignatoriesSettings) -> Result<SignatoriesSettings, SaveError>
+    {
+        let filters: Vec<SignatoryFilter> = settings.signatories.into_iter()
+            .map(|s| match s.document_types.is_empty()
+            {
+                true => SignatoryFilter::All(s.id),
+                false => SignatoryFilter::Types { id: s.id, document_types: s.document_types.into_iter().map(|t| t.id).collect() },
+            })
+            .collect();
+        let mut errors = Vec::new();
+        publication_core::PublicationConfiguration::new(filters.clone()).validate(&mut errors);
+        for (i, filter) in filters.iter().enumerate()
+        {
+            if filters[..i].iter().any(|f| f.id() == filter.id())
+            {
+                errors.push(format!("Подписант {} указан дважды", filter.id()));
+            }
+        }
+        // справочник недоступен - не повод отказывать: id могли взять из него раньше
+        if let Ok(directory) = self.publication.signatory_authorities().await
+        {
+            for filter in &filters
+            {
+                if !directory.iter().any(|a| a.id == filter.id())
+                {
+                    errors.push(format!("Подписанта {} нет в справочнике портала", filter.id()));
+                }
+            }
+        }
+        if !errors.is_empty()
+        {
+            return Err(SaveError::Invalid(errors));
+        }
+        // наименования - в комментарии файла, без них id в config.toml нечитаемы
+        let named = self.named(&filters).await;
+        self.edit_file(|document| write_signatories(document, &filters, &named)).await?;
+        self.publication.set_signatories(filters);
+        self.summarization.request_retro_check();
+        info!("Подписанты суммаризации сохранены в {}: {}", self.path.display(), named.signatories.len());
+        warn_env_overrides("APP_PUBLICATION__");
+        Ok(named)
+    }
+
+    /// Наименования подписантов и видов документов. Ошибка справочника - пустые наименования, не ошибка
+    async fn named(&self, filters: &[SignatoryFilter]) -> SignatoriesSettings
+    {
+        let directory = match self.publication.signatory_authorities().await
+        {
+            Ok(directory) => Some(directory),
+            Err(e) =>
+            {
+                warn!("{:#}", e);
+                None
+            }
+        };
+        let mut signatories = Vec::with_capacity(filters.len());
+        for filter in filters
+        {
+            let name = directory.as_ref()
+                .and_then(|d| d.iter().find(|a| a.id == filter.id()))
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            let document_types = match filter
+            {
+                SignatoryFilter::Types { id, document_types } if !document_types.is_empty() =>
+                {
+                    let known = self.publication.document_types(id).await.unwrap_or_else(|e| { warn!("{:#}", e); Vec::new() });
+                    document_types.iter()
+                        .map(|t| NamedItem { name: known.iter().find(|k| &k.id == t).map(|k| k.name.clone()).unwrap_or_default(), id: t.clone() })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            signatories.push(SignatorySettings { id: filter.id().to_owned(), name, document_types });
+        }
+        SignatoriesSettings { signatories }
+    }
+
+    pub async fn directory_signatories(&self) -> anyhow::Result<Vec<NamedItem>>
+    {
+        Ok(self.publication.signatory_authorities().await?.iter().map(|a| NamedItem { id: a.id.clone(), name: a.name.clone() }).collect())
+    }
+
+    pub async fn directory_document_types(&self, signatory_id: &str) -> anyhow::Result<Vec<NamedItem>>
+    {
+        Ok(self.publication.document_types(signatory_id).await?.into_iter().map(|t| NamedItem { id: t.id, name: t.name }).collect())
+    }
+
+    /// Правка файла конфигурации: чтение, `edit`, запись. Сохранения по очереди
+    async fn edit_file(&self, edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>) -> anyhow::Result<()>
+    {
         let _guard = self.save.lock().await;
         let text = match tokio::fs::read_to_string(&self.path).await
         {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(anyhow::Error::from(e).context(format!("Не удалось прочитать {}", self.path.display())).into()),
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("Не удалось прочитать {}", self.path.display()))),
         };
         let mut document: DocumentMut = text.parse().with_context(|| format!("Не удалось разобрать {}", self.path.display()))?;
-        write_checker(&mut document, &settings)?;
-        write_file(&self.path, document.to_string()).await?;
-        self.checker.set_settings(settings);
-        info!("Параметры проверок сохранены в {}", self.path.display());
-        warn_env_overrides();
-        Ok(settings)
+        edit(&mut document)?;
+        write_file(&self.path, document.to_string()).await
     }
+}
+
+/// `publication.signatories`: строка id - все виды, `{ id, document_types }` - перечисленные. Перед каждым
+/// подписантом комментарий с наименованием (и видов документов). Массив заменяется целиком
+fn write_signatories(document: &mut DocumentMut, filters: &[SignatoryFilter], named: &SignatoriesSettings) -> anyhow::Result<()>
+{
+    let publication = table(document.as_table_mut(), "publication")?;
+    let mut array = Array::new();
+    for (filter, named) in filters.iter().zip(&named.signatories)
+    {
+        let mut value = match filter
+        {
+            SignatoryFilter::All(id) => Value::from(id.as_str()),
+            SignatoryFilter::Types { id, document_types } =>
+            {
+                let mut table = InlineTable::new();
+                table.insert("id", id.as_str().into());
+                table.insert("document_types", Value::Array(document_types.iter().map(String::as_str).collect()));
+                Value::InlineTable(table)
+            }
+        };
+        let mut comment = format!("\n    # {}", if named.name.is_empty() { "(нет в справочнике)" } else { named.name.as_str() });
+        if !named.document_types.is_empty()
+        {
+            let types: Vec<&str> = named.document_types.iter().map(|t| if t.name.is_empty() { t.id.as_str() } else { t.name.as_str() }).collect();
+            comment.push_str(&format!(": {}", types.join(", ")));
+        }
+        comment.push_str("\n    ");
+        value.decor_mut().set_prefix(comment);
+        array.push_formatted(value);
+    }
+    array.set_trailing("\n");
+    array.set_trailing_comma(true);
+    set(publication, "signatories", Value::Array(array));
+    Ok(())
 }
 
 /// Параметры проверок в документ, значения заменяются на месте (комментарий после значения сохраняется)
@@ -144,12 +286,12 @@ async fn write_file(path: &Path, text: String) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Переменные `APP_CHECKER__*` перекрывают файл: после перезапуска будут их значения
-fn warn_env_overrides()
+/// Переменные окружения с префиксом перекрывают файл: после перезапуска будут их значения
+fn warn_env_overrides(prefix: &str)
 {
     for (key, _) in std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v)))
     {
-        if key.starts_with("APP_CHECKER__")
+        if key.starts_with(prefix)
         {
             warn!("Переменная окружения {} перекрывает config.toml, после перезапуска будет ее значение", key);
         }
@@ -193,6 +335,32 @@ mod tests
         assert_eq!(config.checker.settings(), settings());
         // остальное не тронуто
         assert_eq!(config.checker.report_days, CheckerConfiguration::default().report_days);
+    }
+
+    #[test]
+    fn writes_signatories_with_names()
+    {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../config.toml")).unwrap();
+        let mut document: DocumentMut = text.parse().unwrap();
+        let filters = vec![
+            SignatoryFilter::All("225698f1".to_owned()),
+            SignatoryFilter::Types { id: "8005d8c9".to_owned(), document_types: vec!["fd5a8766".to_owned()] },
+        ];
+        let named = SignatoriesSettings { signatories: vec![
+            SignatorySettings { id: "225698f1".to_owned(), name: "Президент Российской Федерации".to_owned(), document_types: vec![] },
+            SignatorySettings { id: "8005d8c9".to_owned(), name: "Правительство Российской Федерации".to_owned(),
+                document_types: vec![NamedItem { id: "fd5a8766".to_owned(), name: "Постановление".to_owned() }] },
+        ]};
+        write_signatories(&mut document, &filters, &named).unwrap();
+        let written = document.to_string();
+        assert!(written.contains("    # Президент Российской Федерации\n    \"225698f1\","), "{written}");
+        assert!(written.contains("    # Правительство Российской Федерации: Постановление\n    { id = \"8005d8c9\", document_types = [\"fd5a8766\"] },"), "{written}");
+        // остальной файл не тронут
+        assert!(written.contains("# время ночной проверки (местное), проверяется прошедший день"));
+        #[derive(serde::Deserialize)]
+        struct Config { publication: publication_core::PublicationConfiguration }
+        let config: Config = Figment::new().merge(Toml::string(&written)).extract().unwrap();
+        assert_eq!(config.publication.signatories, filters);
     }
 
     #[test]

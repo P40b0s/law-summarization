@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()>
     tokio::spawn(async move  { background_service.start_service().await } );
     tokio::spawn(async move  { health_service.start_health_check().await } );
     let checker_service = CheckerService::start(configuration.checker.clone(), Arc::clone(&publication_service), Arc::new(RecognizedPages(Arc::clone(&summarization_service))), &configuration.storage.database).await?;
-    let settings_service = settings::SettingsService::new(Arc::clone(&checker_service));
+    let settings_service = settings::SettingsService::new(Arc::clone(&checker_service), Arc::clone(&publication_service), Arc::clone(&summarization_service));
     let gpu = gpu::start(configuration.gpu.metrics_url.clone());
     let app_state = AppState { summarization_service, publication_service, checker_service, settings_service, gpu };
     info!("Апи сервера доступно на {}", &addr);

@@ -193,6 +193,33 @@ impl ApiClient
         self.post_accepted(routes::CHECKS_RECHECK, req).await
     }
 
+    pub async fn signatories(&self) -> Result<shared::SignatoriesSettings>
+    {
+        self.get_json(routes::SETTINGS_SIGNATORIES).await
+    }
+
+    pub async fn save_signatories(&self, req: &shared::SignatoriesSettings) -> Result<shared::SignatoriesSettings>
+    {
+        self.post_json(routes::SETTINGS_SIGNATORIES_SAVE, req).await
+    }
+
+    pub async fn directory_signatories(&self) -> Result<Vec<shared::NamedItem>>
+    {
+        self.get_json(routes::DIRECTORY_SIGNATORIES).await
+    }
+
+    pub async fn directory_document_types(&self, req: &shared::DocumentTypesRequest) -> Result<Vec<shared::NamedItem>>
+    {
+        self.post_json(routes::DIRECTORY_DOCUMENT_TYPES, req).await
+    }
+
+    async fn get_json<Resp: DeserializeOwned>(&self, route: &str) -> Result<Resp>
+    {
+        let url = [&self.url, route].concat();
+        let response = self.client.get(url).send().await?;
+        Self::check_response(response).await
+    }
+
     pub async fn checker_settings(&self) -> Result<shared::CheckerSettings>
     {
         let url = [&self.url, routes::CHECKS_SETTINGS].concat();

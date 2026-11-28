@@ -41,6 +41,16 @@ pub mod routes
     /// POST [`CheckerSettings`](super::CheckerSettings) -> [`CheckerSettings`](super::CheckerSettings),
     /// применяются без перезапуска и сохраняются в config.toml; 400 - неверные значения
     pub const CHECKS_SETTINGS_SAVE: &str = v1!("/checks/settings/save");
+    /// GET -> [`SignatoriesSettings`](super::SignatoriesSettings), подписанты суммаризации с наименованиями
+    pub const SETTINGS_SIGNATORIES: &str = v1!("/settings/signatories");
+    /// POST [`SignatoriesSettings`](super::SignatoriesSettings) -> [`SignatoriesSettings`](super::SignatoriesSettings):
+    /// применяются без перезапуска (сразу внеочередная проверка за `processing.retro_days`) и сохраняются
+    /// в config.toml; наименования в запросе не нужны. 400 - пустой список, дубли, неизвестный подписант
+    pub const SETTINGS_SIGNATORIES_SAVE: &str = v1!("/settings/signatories/save");
+    /// GET -> `Vec<`[`NamedItem`](super::NamedItem)`>` - справочник подписантов портала, федеральные сверху
+    pub const DIRECTORY_SIGNATORIES: &str = v1!("/directory/signatories");
+    /// POST [`DocumentTypesRequest`](super::DocumentTypesRequest) -> `Vec<`[`NamedItem`](super::NamedItem)`>` - виды документов подписанта
+    pub const DIRECTORY_DOCUMENT_TYPES: &str = v1!("/directory/document_types");
 }
 
 mod checks;
@@ -245,4 +255,36 @@ impl FromStr for SseMessageType
             _ => Err(format!("Неизвестное значение: {}", s))
         }
     }
+}
+/// Элемент справочника портала (подписант, вид документа)
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NamedItem
+{
+    pub id: String,
+    pub name: String,
+}
+
+/// Подписанты, документы которых суммаризируются (`publication.signatories`)
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SignatoriesSettings
+{
+    pub signatories: Vec<SignatorySettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SignatorySettings
+{
+    pub id: String,
+    /// из справочника портала, пусто - не найден или справочник недоступен
+    #[serde(default)]
+    pub name: String,
+    /// виды документов, пусто - все виды подписанта
+    #[serde(default)]
+    pub document_types: Vec<NamedItem>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DocumentTypesRequest
+{
+    pub signatory_id: String,
 }

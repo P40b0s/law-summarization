@@ -2,7 +2,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
 use checker_core::{Cancel, Delete, Resume, CheckerEvent, Recheck};
-use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
+use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, DocumentTypesRequest, NamedItem, SignatoriesSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, state::AppState};
@@ -22,6 +22,10 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_RECHECK, post(recheck_document))
         .route(routes::CHECKS_DELETE, post(delete_check_report))
         .route(routes::CHECKS_RESUME, post(resume_check))
+        .route(routes::SETTINGS_SIGNATORIES, get(get_signatories))
+        .route(routes::SETTINGS_SIGNATORIES_SAVE, post(save_signatories))
+        .route(routes::DIRECTORY_SIGNATORIES, get(get_directory_signatories))
+        .route(routes::DIRECTORY_DOCUMENT_TYPES, post(get_directory_document_types))
         .route(routes::CHECKS_SETTINGS, get(get_checker_settings))
         .route(routes::CHECKS_SETTINGS_SAVE, post(save_checker_settings))
         .with_state(app_state)
@@ -141,6 +145,33 @@ pub async fn resume_check(
         Resume::NotFound => Err(AppError::NotFound(format!("отчет проверки {}", req.id))),
         Resume::NotResumable(status) => Err(AppError::BadRequest(format!("отчет проверки {} не прерван и не отменен: {}", req.id, status.as_str()))),
     }
+}
+
+pub async fn get_signatories(State(app_state): State<Arc<AppState>>) -> Json<SignatoriesSettings>
+{
+    Json(app_state.settings_service.signatories().await)
+}
+
+/// Подписанты суммаризации: применяются сразу (внеочередная проверка за `retro_days`) и сохраняются в config.toml
+pub async fn save_signatories(
+    State(app_state): State<Arc<AppState>>,
+    Json(settings): Json<SignatoriesSettings>)
+-> Result<Json<SignatoriesSettings>, AppError>
+{
+    Ok(Json(app_state.settings_service.save_signatories(settings).await?))
+}
+
+pub async fn get_directory_signatories(State(app_state): State<Arc<AppState>>) -> Result<Json<Vec<NamedItem>>, AppError>
+{
+    Ok(Json(app_state.settings_service.directory_signatories().await?))
+}
+
+pub async fn get_directory_document_types(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<DocumentTypesRequest>)
+-> Result<Json<Vec<NamedItem>>, AppError>
+{
+    Ok(Json(app_state.settings_service.directory_document_types(&req.signatory_id).await?))
 }
 
 pub async fn get_checker_settings(State(app_state): State<Arc<AppState>>) -> Json<CheckerSettings>

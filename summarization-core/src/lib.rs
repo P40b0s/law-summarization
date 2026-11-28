@@ -56,7 +56,10 @@ pub struct SummarizationService
     progress: std::sync::Mutex<ProgressState>,
     databse_service: tokio::sync::mpsc::Sender<DbCommand>,
     ai_service: AiService,
-    configuration: Arc<CoreConfiguration>
+    configuration: Arc<CoreConfiguration>,
+    /// внеочередная ретро-проверка (сменились подписанты): цикл обработки просыпается и проверяет `retro_days`
+    retro_requested: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
 
 }
 
@@ -77,6 +80,8 @@ impl SummarizationService
             configuration: config,
             events_stream: tokio::sync::broadcast::channel(100).0,
             progress: std::sync::Mutex::new(ProgressState::default()),
+            retro_requested: std::sync::atomic::AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
         })
     }
     /// Подписка на события сервиса. Вместе с подпиской возвращается текущий прогресс обработки,
@@ -121,12 +126,34 @@ impl SummarizationService
         self.check_dates(start_date, today).await;
         loop 
         {
-            interval.tick().await;
+            tokio::select!
+            {
+                _ = interval.tick() => (),
+                _ = self.wake.notified() => (),
+            }
             // вчерашний день проверяем тоже, чтобы не потерять документы опубликованные после последней проверки перед полуночью
             let today = chrono::Local::now().date_naive();
+            let days = if self.retro_requested.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                info!("Внеочередная проверка за {} дней", self.configuration.processing.retro_days);
+                self.configuration.processing.retro_days
+            }
+            else
+            {
+                1
+            };
             self.cleanup_pages().await;
-            self.check_dates(today - Days::new(1), today).await;
+            self.check_dates(today - Days::new(days), today).await;
         }
+    }
+
+    /// Внеочередная проверка за `retro_days` (например, добавлены подписанты): выполняется в цикле обработки
+    /// сразу, если он ждет, или после текущей пачки. Обработка не идет параллельно сама с собой
+    pub fn request_retro_check(&self)
+    {
+        self.retro_requested.store(true, std::sync::atomic::Ordering::Release);
+        // notify_one хранит разрешение, если цикл сейчас занят обработкой
+        self.wake.notify_one();
     }
 
     pub async fn start_health_check(&self)

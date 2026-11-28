@@ -1761,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "law-summarization"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "lazy_static"
@@ -2335,6 +2335,7 @@ name = "publication-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "bytes",
  "figment",
  "publication-client",

@@ -1,14 +1,22 @@
+use std::{sync::Arc, time::{Duration, Instant}};
+
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
-use publication_client::{PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient};
+use publication_client::{DocumentType, PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient, SignatoryAuthority};
 use utilites::Date;
 
-use crate::configuration::PublicationConfiguration;
+use crate::configuration::{PublicationConfiguration, SignatoryFilter};
+
+/// справочник подписантов (~4000) меняется редко, перезапрашивается раз в сутки
+const DIRECTORY_TTL: Duration = Duration::from_secs(24 * 3600);
 
 pub struct PublicationService<T: PublicationApiClient>
 {
     client: T,
-    configuration: PublicationConfiguration,
+    /// подписанты суммаризации меняются без перезапуска ([`Self::set_signatories`]), чтение без блокировок
+    signatories: ArcSwap<Vec<SignatoryFilter>>,
+    authorities: tokio::sync::Mutex<Option<(Instant, Arc<Vec<SignatoryAuthority>>)>>,
 }
 impl<T: PublicationApiClient> PublicationService<T>
 {
@@ -17,12 +25,46 @@ impl<T: PublicationApiClient> PublicationService<T>
         Self
         {
             client,
-            configuration
+            signatories: ArcSwap::from_pointee(configuration.signatories),
+            authorities: tokio::sync::Mutex::new(None),
         }
     }
-    pub fn configuration(&self) -> &PublicationConfiguration
+
+    /// Подписанты, документы которых суммаризируются
+    pub fn signatories(&self) -> Arc<Vec<SignatoryFilter>>
     {
-        &self.configuration
+        self.signatories.load_full()
+    }
+
+    /// Новые подписанты (уже проверенные), применяются со следующего поиска документов
+    pub fn set_signatories(&self, signatories: Vec<SignatoryFilter>)
+    {
+        self.signatories.store(Arc::new(signatories));
+    }
+
+    /// Справочник подписантов портала, по убыванию веса (федеральные сверху). Кэш на сутки, общий для
+    /// одновременных запросов: под блокировкой портал запрашивается один раз
+    pub async fn signatory_authorities(&self) -> anyhow::Result<Arc<Vec<SignatoryAuthority>>>
+    {
+        let mut cached = self.authorities.lock().await;
+        if let Some((at, list)) = cached.as_ref() && at.elapsed() < DIRECTORY_TTL
+        {
+            return Ok(Arc::clone(list));
+        }
+        let mut list = self.client.get_signatory_authorites().await.context("Не удалось получить справочник подписантов")?;
+        list.sort_by(|a, b| b.weight.cmp(&a.weight));
+        let list = Arc::new(list);
+        *cached = Some((Instant::now(), Arc::clone(&list)));
+        Ok(list)
+    }
+
+    /// Виды документов подписанта, по убыванию веса
+    pub async fn document_types(&self, signatory_id: &str) -> anyhow::Result<Vec<DocumentType>>
+    {
+        let mut types = self.client.get_documents_types(Some(signatory_id)).await
+            .with_context(|| format!("Не удалось получить виды документов подписанта {}", signatory_id))?;
+        types.sort_by(|a, b| b.weight.cmp(&a.weight));
+        Ok(types)
     }
 }
 
@@ -53,7 +95,9 @@ impl<T: PublicationApiClient> PublicationService<T>
     pub async fn search_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
-        for signatory in &self.configuration.signatories
+        // снимок: подписанты не меняются посреди поиска
+        let signatories = self.signatories.load_full();
+        for signatory in signatories.iter()
         {
             let docs = self.client.search_documents(date, Some(signatory.id()), None).await
                 .with_context(|| format!("Не удалось получить документы за {} подписанта {}", date, signatory.id()))?;
