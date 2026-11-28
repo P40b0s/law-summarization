@@ -8,29 +8,25 @@ use super::connection::new_connection;
 use super::documents::{DocumentsTable, DocumentsDbo};
 use super::pages::PagesTable;
 
+/// Открывает базу (создает файл, включает WAL, создает таблицы) и запускает обработку команд.
+/// Возвращается когда база готова: другие подсервисы открывают тот же файл только после этого,
+/// иначе одновременная инициализация новой базы дает `database is locked`.
 /// `database` - путь к файлу базы, относительный - от рабочей директории
-pub fn start_database_service(receiver: mpsc::Receiver<DbCommand>, database: String)
-{
-    tokio::spawn(async move 
-    {
-        match database_service(receiver, &database).await
-        {
-            Ok(_) => info!("Database service stopped"),
-            Err(e) => 
-            {
-                // без базы сервис бесполезен, завершаем процесс, а не оставляем его полуживым
-                error!("Database service crashed: {}", e);
-                std::process::exit(1);
-            }
-        }
-    });
-}
-
-async fn database_service(mut receiver: mpsc::Receiver<DbCommand>, database: &str) -> anyhow::Result<()>
+pub async fn start_database_service(receiver: mpsc::Receiver<DbCommand>, database: &str) -> anyhow::Result<()>
 {
     let pool = Arc::new(new_connection(database).await?);
     let documents = DocumentsTable::new(Arc::clone(&pool)).await?;
     let pages = PagesTable::new(pool).await?;
+    tokio::spawn(async move
+    {
+        database_service(receiver, documents, pages).await;
+        info!("Database service stopped");
+    });
+    Ok(())
+}
+
+async fn database_service(mut receiver: mpsc::Receiver<DbCommand>, documents: DocumentsTable, pages: PagesTable)
+{
     while let Some(command) = receiver.recv().await 
     {
         match command 
@@ -124,6 +120,12 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>, database: &st
                     .inspect_err(|e| error!("Failed to get pages of {}: {}", eo_number, e));
                 respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetPages: {:?}", e));
             }
+            DbCommand::GetPage { eo_number, page, respond } =>
+            {
+                let result = pages.get_page(&eo_number, page).await
+                    .inspect_err(|e| error!("Failed to get page {} of {}: {}", page, eo_number, e));
+                respond.send(result).unwrap_or_else(|e| error!("Failed to send response for GetPage: {:?}", e));
+            }
             DbCommand::CleanupPages { days, respond } =>
             {
                 let result = pages.delete_older_than(days).await
@@ -139,5 +141,4 @@ async fn database_service(mut receiver: mpsc::Receiver<DbCommand>, database: &st
             }
         }
     }
-    Ok(())
 }

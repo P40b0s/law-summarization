@@ -23,7 +23,7 @@ impl PagesTable
 {
     fn create_code() -> &'static str
     {
-        "BEGIN;
+        "BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS pages (
         eo_number TEXT NOT NULL,
         page INTEGER NOT NULL,
@@ -64,6 +64,16 @@ impl PagesTable
             .await
             .context("Failed to fetch page texts")?;
         Ok(pages)
+    }
+
+    pub async fn get_page(&self, eo_number: &str, page: i64) -> Result<Option<PageText>>
+    {
+        sqlx::query_as::<_, PageText>("SELECT page, text, tokens FROM pages WHERE eo_number = ? AND page = ?")
+            .bind(eo_number)
+            .bind(page)
+            .fetch_optional(&*self.connection)
+            .await
+            .context("Failed to fetch page text")
     }
 
     /// Удаляет страницы, распознанные раньше чем `days` дней назад, возвращает количество удаленных

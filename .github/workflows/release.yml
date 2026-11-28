@@ -91,7 +91,7 @@ jobs:
           dir="law-summarization-server-$VERSION"
           mkdir "$dir"
           cp "target/$TARGET/release/api" "$dir/law-summarization-server"
-          cp config.toml deploy/law-summarization.service "$dir/"
+          cp config.toml deploy/law-summarization.service deploy/llama-server.service "$dir/"
           tar czf "$dir-linux-x86_64.tar.gz" "$dir"
 
       - uses: actions/upload-artifact@v4

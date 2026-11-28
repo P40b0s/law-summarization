@@ -18,6 +18,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -84,12 +97,15 @@ checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 name = "api"
 version = "0.1.0"
 dependencies = [
+ "ai-core",
  "anyhow",
  "axum",
+ "checker-core",
  "chrono",
  "figment",
  "futures",
  "publication-client",
+ "publication-core",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -492,6 +508,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "checker-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "futures",
+ "publication-core",
+ "serde",
+ "serde_json",
+ "shared",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "utilites",
+ "zune-png",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -500,6 +535,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -2292,6 +2328,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "publication-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "figment",
+ "publication-client",
+ "serde",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "utilites",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3313,6 +3364,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "summarization-core"
 version = "0.1.0"
 dependencies = [
+ "ai-core",
  "anyhow",
  "arc-swap",
  "base64",
@@ -3321,8 +3373,7 @@ dependencies = [
  "figment",
  "futures",
  "image",
- "publication-client",
- "reqwest",
+ "publication-core",
  "serde",
  "serde_json",
  "shared",
@@ -4449,4 +4500,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
+]
+
+[[package]]
+name = "zune-png"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a321146329f7617ba0a5b26982cba45b7ce78163135aba78be25850aefcea80"
+dependencies = [
+ "zune-core",
+ "zune-inflate",
 ]

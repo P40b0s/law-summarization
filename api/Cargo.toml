@@ -17,6 +17,9 @@ publication-client.workspace = true
 utilites.workspace = true
 figment.workspace = true
 summarization-core = { path = "../summarization-core" }
+ai-core = { path = "../ai-core" }
+publication-core = { path = "../publication-core" }
+checker-core = { path = "../checker-core" }
 tower-http.workspace = true
 thiserror="2.0.18"
 chrono = "0.4.45"

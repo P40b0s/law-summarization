@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 shared ={ path = "../shared"}
+ai-core = { path = "../ai-core" }
+publication-core = { path = "../publication-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -12,15 +14,13 @@ sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-publication-client.workspace = true
 utilites.workspace = true
-base64="0.22.1"
-reqwest = { version = "0.13.3", features = ["json"] }
 bytes.workspace = true
 chrono = "0.4"
 futures = "0.3"
 
 [dev-dependencies]
+base64="0.22.1"
 image = "0.25.10"
 arc-swap = "1.9.1"
 figment.workspace = true

@@ -36,7 +36,7 @@ flowchart LR
 ## Требования
 
 - Rust 1.91+ (edition 2024)
-- `llama-server` из [llama.cpp](https://github.com/ggml-org/llama.cpp) с мультимодальной моделью. Рабочая конфигурация — Qwen3.6-35B-A3B, команда запуска лежит в [`llama.txt`](summarization-core/src/ai_service/llama.txt). Сервису нужны эндпоинты `/v1/chat/completions` и `/slots`.
+- `llama-server` из [llama.cpp](https://github.com/ggml-org/llama.cpp) с мультимодальной моделью. Рабочая конфигурация — Qwen3.6-35B-A3B, команда запуска лежит в [`llama.txt`](ai-core/llama.txt). Сервису нужны эндпоинты `/v1/chat/completions` и `/slots`.
 - Для клиента: Flutter SDK и [rinf CLI](https://pub.dev/packages/rinf) (`cargo install rinf_cli`). Для сборки под Linux нужны `clang`, `cmake`, `ninja` и `gtk3-devel`.
 
 ## Запуск сервера
@@ -60,7 +60,7 @@ APP_SERVER__PORT=8082 APP_PROCESSING__CHECK_PERIOD_MIN=10 cargo run --release
 Workflow [`Release`](.github/workflows/release.yml) собирает релиз `v<версия>`, версия берётся из `version` в корневом `Cargo.toml`. После пуша в `master` с новой версией сборка запускается сама, если такого релиза ещё нет. Ручной запуск во вкладке Actions пересобирает текущую версию и заменяет архивы в её релизе.
 
 В релиз попадают:
-- `law-summarization-server-<версия>-linux-x86_64.tar.gz` — сервер: статический бинарник (musl, не зависит от версии glibc, запускается на РОСЕ и любом другом x86_64 Linux), `config.toml` и systemd-юнит [`law-summarization.service`](deploy/law-summarization.service), в комментариях к которому описана установка;
+- `law-summarization-server-<версия>-linux-x86_64.tar.gz` — сервер: статический бинарник (musl, не зависит от версии glibc, запускается на РОСЕ и любом другом x86_64 Linux), `config.toml` и systemd-юниты [`law-summarization.service`](deploy/law-summarization.service) и [`llama-server.service`](deploy/llama-server.service) (llama.cpp с моделью, ставится на машину с GPU), в комментариях к которым описана установка;
 - `law-summarization-client-windows-<версия>.zip` — клиент под Windows, `config.toml` с адресом сервера лежит рядом с exe.
 
 ## Конфигурация
@@ -74,6 +74,7 @@ Workflow [`Release`](.github/workflows/release.yml) собирает релиз 
 | `ai.url` | `http://127.0.0.1:8080` | Адрес `llama-server` |
 | `ai.model` | — (обязательно) | Имя модели в запросах к `llama-server` |
 | `ai.request_timeout_sec` | `600` | Таймаут одного запроса к модели |
+| `ai.parallel` | `1` | Сколько запросов одновременно отправляется в модель (обычно = `-np` llama-server). Суммаризация в приоритете: пока она идёт, запросы проверок ждут |
 | `ai.fragment_tokens` | `100000` | Максимальный фрагмент текста в одном запросе, документы длиннее пересказываются по частям |
 | `ai.summary_repeat_penalty` | настройка сервера | `repeat_penalty` при суммаризации. При распознавании всегда `1.0` |
 | `publication.api_url` | `http://publication.pravo.gov.ru/api/` | API портала опубликования |
@@ -85,6 +86,19 @@ Workflow [`Release`](.github/workflows/release.yml) собирает релиз 
 | `processing.max_attempts` | `3` | Сколько раз повторять документ, завершившийся ошибкой |
 | `storage.database` | `law_summaries.sq3` | Файл базы SQLite, относительный путь — от рабочей директории |
 | `storage.page_cache_days` | `30` | Сколько дней хранить распознанные страницы |
+| `checker.scheduled` | `true` | Проверка документов по расписанию: при старте и каждую ночь проверяются прошедшие `retro_days` дней, за которые ещё нет отчёта |
+| `checker.retro_days` | `5` | Сколько прошедших дней проверять по расписанию |
+| `checker.run_at` | `02:00` | Время ночной проверки (местное), проверяется прошедший день |
+| `checker.report_days` | `30` | Сколько дней хранить отчёты проверок |
+| `checker.max_period_days` | `31` | Максимальный период ручной проверки |
+| `checker.download_parallel` | `4` | Сколько страниц документа скачивается одновременно |
+| `checker.blank_page.ink_threshold` | `128` | Пиксель темнее (0–255) считается текстом |
+| `checker.blank_page.min_ink_ratio` | `0.0002` | Страница пустая, если доля тёмных пикселей меньше (0.02%) |
+| `checker.blank_page.margin_percent` | `5` | Поля страницы, которые не учитываются, % от размера |
+| `checker.blank_page.mark_max_width_percent` | `8` | Страница с одним номером тоже пустая: все тёмные пиксели умещаются в рамку не шире (% ширины страницы). `0` — правило отключено |
+| `checker.blank_page.mark_max_height_percent` | `3` | …и не выше (% высоты страницы) |
+| `checker.title.enabled` | `true` | Сверка наименования из `complex_name` с первой страницей (номер и дата не сравниваются, документы без наименования — `skipped`). Страница распознаётся моделью с низким приоритетом и попадает в кэш суммаризации |
+| `checker.title.warning_similarity` | `[0.75, 0.9]` | Диапазон `[от, до)` похожести наименования на самый похожий фрагмент первой страницы (0..1, 1.0 — символ в символ), в котором результат `warning` с отличающимися фрагментами: «измене[н]ий» в карточке и «измене[и]ий» на странице. Не ниже верхней границы — `passed`, ниже нижней — `failed` (наименование на странице не найдено) |
 
 ### Какие документы обрабатывать
 
@@ -129,7 +143,7 @@ server_url = "http://192.168.0.10:8081"
 
 API рассчитано только на нативный клиент: CORS не включён, поэтому страницы в браузере ответы не прочитают. На запросы с серверов и из `curl` это не влияет. Пути эндпоинтов объявлены в `shared::routes`, их используют и сервер, и клиент.
 
-Все запросы, кроме `/events`, — `POST` с JSON-телом. Ошибки возвращаются как `{"err": "..."}` с кодом 400, 404 или 500.
+Все запросы, кроме `/events` и `/checks/reports`, — `POST` с JSON-телом. Ошибки возвращаются как `{"err": "..."}` с кодом 400, 404 или 500.
 
 | Метод | Путь | Ответ |
 |---|---|---|
@@ -138,6 +152,9 @@ API рассчитано только на нативный клиент: CORS �
 | POST | `/api/v1/documents/update` | Сохранённый документ и состояние календаря на его дату |
 | POST | `/api/v1/pages` | PNG страницы (`image/png`) |
 | GET | `/api/v1/events` | SSE: прогресс обработки, состояние модели, обновления календаря |
+| POST | `/api/v1/checks/run` | `202`, `{"report_id": ...}`: проверка документов с `from` по `to` поставлена в очередь |
+| GET | `/api/v1/checks/reports` | Отчёты проверок за срок хранения, новые сверху, с прогрессом (`documents`, `processed`, `problems`) |
+| POST | `/api/v1/checks/report` | Отчёт `{"id": ...}` с результатами по каждому документу и проверке |
 
 При подключении к `/events` сразу приходит текущий прогресс обработки, если она идёт.
 

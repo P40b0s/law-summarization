@@ -17,6 +17,8 @@ pub enum AppError
     PathNotFound,
     #[error("Некорректный запрос: {0}")]
     BadRequest(String),
+    #[error("Не найдено: {0}")]
+    NotFound(String),
     #[error(transparent)]
     AnyhowError(#[from] anyhow::Error),
 }
@@ -38,7 +40,7 @@ impl IntoResponse for AppError
         let status = match &self
         {
             AppError::DeserializeError(_) | AppError::UtilitesError(_) | AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            AppError::PathNotFound => StatusCode::NOT_FOUND,
+            AppError::PathNotFound | AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::IoError(_) | AppError::AnyhowError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = self.to_string();

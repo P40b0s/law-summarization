@@ -1,0 +1,19 @@
+[package]
+name = "checker-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+shared = { path = "../shared" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+publication-core = { path = "../publication-core" }
+utilites.workspace = true
+bytes.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+zune-png = "0.5.2"

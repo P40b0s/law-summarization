@@ -2,9 +2,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use figment::{Figment, providers::{Env, Format, Toml}, value::Value};
 use serde::Deserialize;
-use summarization_core::{CoreConfiguration, configuration::{AiConfiguration, ProcessingConfiguration, PublicationConfiguration, StorageConfiguration}};
+use ai_core::AiConfiguration;
+use checker_core::CheckerConfiguration;
+use publication_core::PublicationConfiguration;
+use summarization_core::{CoreConfiguration, configuration::{ProcessingConfiguration, StorageConfiguration}};
 
-/// config.toml сервера. Секции `[ai]`, `[publication]`, `[processing]`, `[storage]` передаются в ядро
+/// config.toml сервера. `[ai]` и `[publication]` - общие сервисы, `[processing]` и `[storage]` - суммаризация,
+/// `[checker]` - проверки документов (отчеты хранятся в той же базе `storage.database`)
 #[derive(Deserialize)]
 pub struct Configuration
 {
@@ -16,6 +20,8 @@ pub struct Configuration
     pub processing: ProcessingConfiguration,
     #[serde(default)]
     pub storage: StorageConfiguration,
+    #[serde(default)]
+    pub checker: CheckerConfiguration,
 }
 
 /// `[server]` - HTTP API
@@ -64,7 +70,11 @@ impl Configuration
 
     fn validate(&self) -> Vec<String>
     {
-        self.core().validate()
+        // ai проверяется в core()
+        let mut errors = self.core().validate();
+        self.publication.validate(&mut errors);
+        self.checker.validate(&mut errors);
+        errors
     }
 
     pub fn address(&self) -> SocketAddr
@@ -72,13 +82,12 @@ impl Configuration
         SocketAddr::new(self.server.host, self.server.port)
     }
 
-    /// Настройки ядра
+    /// Настройки суммаризации
     pub fn core(&self) -> CoreConfiguration
     {
         CoreConfiguration
         {
             ai: self.ai.clone(),
-            publication: self.publication.clone(),
             processing: self.processing.clone(),
             storage: self.storage.clone(),
         }

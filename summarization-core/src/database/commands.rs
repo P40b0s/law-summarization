@@ -78,6 +78,13 @@ pub enum DbCommand
         eo_number: String,
         respond: oneshot::Sender<anyhow::Result<Vec<super::PageText>>>,
     },
+    /// Распознанный текст одной страницы, если он есть в кэше
+    GetPage
+    {
+        eo_number: String,
+        page: i64,
+        respond: oneshot::Sender<anyhow::Result<Option<super::PageText>>>,
+    },
     /// Удалить распознанные страницы старше указанного количества дней
     CleanupPages
     {

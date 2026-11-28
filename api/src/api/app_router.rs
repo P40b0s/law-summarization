@@ -1,7 +1,7 @@
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
-use shared::{routes, CalendarRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, SseMessageType, UpdateDocumentRequest};
+use shared::{routes, CalendarRequest, CheckReportRequest, CheckReportsResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, state::AppState};
@@ -14,6 +14,9 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::DOCUMENTS_BY_PUBLICATION_DATE, post(get_documents_by_publication_date))
         .route(routes::DOCUMENTS_UPDATE, post(update_document))
         .route(routes::EVENTS, get(sse_handler))
+        .route(routes::CHECKS_RUN, post(run_checks))
+        .route(routes::CHECKS_REPORTS, get(get_check_reports))
+        .route(routes::CHECKS_REPORT, post(get_check_report))
         .with_state(app_state)
 }
 
@@ -66,7 +69,7 @@ pub async fn get_page(
 {
     let page_number = u32::try_from(req.page_number)
         .map_err(|_| AppError::BadRequest(format!("Некорректный номер страницы: {}", req.page_number)))?;
-    let page = app_state.summarization_service.publication_service.get_png(&req.id, page_number).await?;
+    let page = app_state.publication_service.get_png(&req.id, page_number).await?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "image/png")],
@@ -75,6 +78,35 @@ pub async fn get_page(
 }
 
 
+
+/// Ставит проверку документов за период в очередь, отчет готов когда его статус `done`
+pub async fn run_checks(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<RunChecksRequest>)
+-> Result<Response<Body>, AppError>
+{
+    let (from, to) = (req.from.as_naive_datetime().date(), req.to.as_naive_datetime().date());
+    let checker = &app_state.checker_service;
+    checker.validate_period(from, to).map_err(AppError::BadRequest)?;
+    let report_id = checker.run_manual(from, to).await?;
+    Ok((StatusCode::ACCEPTED, Json(RunChecksResponse { report_id })).into_response())
+}
+
+pub async fn get_check_reports(State(app_state): State<Arc<AppState>>) -> Result<Response<Body>, AppError>
+{
+    let reports = app_state.checker_service.reports().await?;
+    Ok((StatusCode::OK, Json(CheckReportsResponse { reports })).into_response())
+}
+
+pub async fn get_check_report(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<CheckReportRequest>)
+-> Result<Response<Body>, AppError>
+{
+    let report = app_state.checker_service.report(req.id).await?
+        .ok_or_else(|| AppError::NotFound(format!("отчет проверки {}", req.id)))?;
+    Ok((StatusCode::OK, Json(report)).into_response())
+}
 
 async fn sse_handler(
      State(app_state): State<Arc<AppState>>,

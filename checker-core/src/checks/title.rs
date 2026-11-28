@@ -1,0 +1,496 @@
+//! Наименование из `complex_name` карточки против первой страницы документа.
+//!
+//! Сравнивается только наименование: оно всегда на первой странице. Номер и дата не сравниваются - они стоят
+//! где угодно (у законов и указов в конце, у министерств в полях бланка рядом со штампом регистрации Минюста
+//! со своими номером и датой) и дают ложные ошибки.
+//!
+//! Первая страница распознается моделью с `Priority::Low` (результат попадает в кэш страниц суммаризации).
+//! Сравнение без ИИ: тексты нормализуются (нижний регистр, `ё` -> `е`, латинские двойники -> кириллица, только
+//! буквы и цифры) и наименование ищется нечетко - расстояние Левенштейна до ближайшего фрагмента страницы.
+
+use chrono::NaiveDate;
+use publication_core::PublicationDocumentCard;
+use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference};
+
+use std::fmt::Write;
+
+use crate::{PageTextSource, checks::Outcome, configuration::TitleConfiguration};
+
+const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+
+pub async fn run<T: PageTextSource>(texts: &T, card: &PublicationDocumentCard, cfg: &TitleConfiguration) -> Outcome
+{
+    // без наименования сравнивать нечего, страница не распознается
+    let Some(title) = title(&card.complex_name)
+    else
+    {
+        return Outcome::new(CheckKind::Title, CheckStatus::Skipped, Some("У документа нет наименования".to_owned()), None);
+    };
+    let raw_page = match texts.page_text(card, 1).await
+    {
+        Ok(text) => text,
+        Err(e) => return Outcome::new(CheckKind::Title, CheckStatus::Error, Some(format!("Не удалось распознать первую страницу: {:#}", e)), None),
+    };
+    let expected = Normalized::new(title);
+    let page = Normalized::new(&raw_page);
+    let [fail_below, pass_from] = cfg.warning_similarity;
+    let found = find(&expected.chars, &page.chars, fail_below);
+    // отличия ищутся только у похожих наименований, у чужого документа отличается все
+    let differences = if found.similarity < 1.0 && found.similarity >= fail_below
+    {
+        differences(&expected.chars, &page.chars[found.start..found.end])
+            .into_iter()
+            .map(|d| TitleDifference
+            {
+                card: expected.fragment(title, d.pattern),
+                page: page.fragment(&raw_page, (d.text.0 + found.start, d.text.1 + found.start)),
+            })
+            .collect()
+    }
+    else
+    {
+        Vec::new()
+    };
+    let (status, message) = if found.similarity >= pass_from
+    {
+        (CheckStatus::Passed, None)
+    }
+    else
+    {
+        let status = if found.similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
+        let mut message = format!("Наименование совпадает с первой страницей на {:.0}%", found.similarity * 100.0);
+        for d in differences.iter().take(MESSAGE_DIFFERENCES)
+        {
+            let _ = write!(message, "; в карточке «{}», на странице «{}»", d.card, d.page);
+        }
+        if differences.len() > MESSAGE_DIFFERENCES
+        {
+            let _ = write!(message, "; еще отличий: {}", differences.len() - MESSAGE_DIFFERENCES);
+        }
+        (status, Some(message))
+    };
+    Outcome::new(CheckKind::Title, status, message, Some(CheckDetails::Title { title_similarity: found.similarity, differences }))
+}
+
+/// сколько отличий показывать в сообщении, остальные - только в `details`
+const MESSAGE_DIFFERENCES: usize = 3;
+/// сколько символов (без пробелов и знаков) показывать вокруг отличия
+const DIFF_CONTEXT: usize = 10;
+/// отличия, между которыми совпадает меньше символов, объединяются в одно
+const DIFF_MERGE_GAP: usize = 4;
+
+/// Наименование из `complex_name` (форматы на портале разные):
+/// - `<вид> от ДД.ММ.ГГГГ № <номер>` + наименование в кавычках второй строкой (не у всех);
+/// - международные договоры: `<наименование> от Д месяца ГГГГ года` + статус в скобках второй строкой
+fn title(complex_name: &str) -> Option<&str>
+{
+    let mut lines = complex_name.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    // вторая строка в скобках - статус ("вступило в силу ..."), а не наименование
+    let second = lines.next()
+        .filter(|l| !l.starts_with('('))
+        .map(|t| t.trim_matches(|c| c == '"' || c == '«' || c == '»' || c == ' '))
+        .filter(|t| !t.is_empty());
+    if second.is_some()
+    {
+        return second;
+    }
+    // договор: наименование в первой строке перед датой, номера нет
+    let (head, tail) = first.rsplit_once(" от ")?;
+    (!tail.contains('№') && parse_words_date(tail).is_some()).then_some(head)
+}
+
+/// `4 марта 2025 года`
+fn parse_words_date(text: &str) -> Option<NaiveDate>
+{
+    let mut parts = text.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = parts.next()?.to_lowercase();
+    let month = MONTHS.iter().position(|m| *m == month)? as u32 + 1;
+    let year: i32 = parts.next()?.parse().ok()?;
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+#[inline]
+fn normalize_char(c: char) -> Option<char>
+{
+    let c = match c
+    {
+        'ё' => 'е',
+        'a' => 'а', 'e' => 'е', 'o' => 'о', 'p' => 'р', 'c' => 'с', 'x' => 'х', 'y' => 'у', 'k' => 'к', 'm' => 'м',
+        c => c,
+    };
+    c.is_alphanumeric().then_some(c)
+}
+
+/// Текст для сравнения: нижний регистр, `ё` -> `е`, латинские буквы-двойники -> кириллица, только буквы и цифры.
+/// Пробелы и переносы убираются: `П О С Т А Н О В Л Е Н И Е` и `измене-\nний` сравниваются как слитные слова.
+/// Для каждого символа хранится его байтовое смещение в исходном тексте - отличия показываются в исходном виде
+struct Normalized
+{
+    chars: Vec<char>,
+    offsets: Vec<usize>,
+}
+
+impl Normalized
+{
+    fn new(text: &str) -> Self
+    {
+        let mut chars = Vec::with_capacity(text.len() / 2);
+        let mut offsets = Vec::with_capacity(text.len() / 2);
+        for (offset, c) in text.char_indices()
+        {
+            for c in c.to_lowercase().filter_map(normalize_char)
+            {
+                chars.push(c);
+                offsets.push(offset);
+            }
+        }
+        Self { chars, offsets }
+    }
+
+    /// Фрагмент исходного текста вокруг отличия `range` (в символах `chars`), отличие в квадратных скобках,
+    /// пробелы и переносы схлопнуты: `внесении измене[н]ий в`. Пустое отличие (символов нет) - `[]`
+    fn fragment(&self, raw: &str, range: (usize, usize)) -> String
+    {
+        let byte = |i: usize| if i < self.offsets.len() { self.offsets[i] } else { raw.len() };
+        // конец символа i в исходном тексте
+        let byte_end = |i: usize| raw[self.offsets[i]..].chars().next().map_or(raw.len(), |c| self.offsets[i] + c.len_utf8());
+        let context_start = byte(range.0.saturating_sub(DIFF_CONTEXT));
+        let context_end = match (range.1 + DIFF_CONTEXT).min(self.chars.len())
+        {
+            0 => 0,
+            end => byte_end(end - 1),
+        };
+        // контекст расширяется до границ слов
+        let context_start = raw[..context_start].rfind(char::is_whitespace)
+            .map_or(0, |i| i + raw[i..].chars().next().map_or(1, char::len_utf8));
+        let context_end = raw[context_end..].find(char::is_whitespace).map_or(raw.len(), |i| context_end + i);
+        let (diff_start, diff_end) = if range.0 < range.1 { (byte(range.0), byte_end(range.1 - 1)) } else { (byte(range.0), byte(range.0)) };
+        let mut out = String::with_capacity(context_end.saturating_sub(context_start) + 2);
+        push_collapsed(&mut out, &raw[context_start..diff_start]);
+        out.push('[');
+        push_collapsed(&mut out, &raw[diff_start..diff_end]);
+        out.push(']');
+        push_collapsed(&mut out, &raw[diff_end..context_end.max(diff_end)]);
+        out.trim().to_owned()
+    }
+}
+
+/// Добавляет текст, пробелы и переносы схлопываются в один пробел, markdown-разметка распознавания убирается
+fn push_collapsed(out: &mut String, text: &str)
+{
+    for c in text.chars()
+    {
+        match c
+        {
+            '*' | '#' | '`' | '_' => (),
+            c if c.is_whitespace() => if !out.ends_with(' ') && !out.ends_with('[') && !out.is_empty() { out.push(' ') },
+            c => out.push(c),
+        }
+    }
+}
+
+/// Лучшее совпадение наименования с фрагментом страницы
+#[derive(Debug, Clone, Copy)]
+struct Found
+{
+    /// 1 - (расстояние Левенштейна / длина наименования)
+    similarity: f32,
+    /// фрагмент страницы `start..end` в символах
+    start: usize,
+    end: usize,
+}
+
+/// Поиск `pattern` в `text` с ошибками (алгоритм Селлерса), O(|pattern| * |text|), одна строка таблицы.
+/// Берется первое совпадение с похожестью не ниже `acceptable` - наименование, а не его повтор в тексте ниже
+/// (в первом пункте наименование часто повторяется дословно), если такого нет - лучшее
+fn find(pattern: &[char], text: &[char], acceptable: f32) -> Found
+{
+    let allowed = ((1.0 - acceptable) * pattern.len() as f32) as usize;
+    if pattern.is_empty()
+    {
+        return Found { similarity: 1.0, start: 0, end: 0 };
+    }
+    // col[i] - (расстояние, начало фрагмента) для pattern[..i] и лучшего фрагмента, заканчивающегося на текущем символе
+    let mut col: Vec<(usize, usize)> = (0..=pattern.len()).map(|i| (i, 0)).collect();
+    let mut best = (pattern.len(), 0, 0);
+    // первое приемлемое совпадение (расстояние, начало, конец) и позиция, где оно найдено
+    let mut first: Option<((usize, usize, usize), usize)> = None;
+    for (j, &t) in text.iter().enumerate()
+    {
+        // фрагмент может начинаться в любом месте текста
+        let mut diag = (0, j);
+        col[0] = (0, j + 1);
+        for i in 1..=pattern.len()
+        {
+            let up = col[i];
+            let replace = (diag.0 + usize::from(pattern[i - 1] != t), diag.1);
+            let insert = (col[i - 1].0 + 1, col[i - 1].1);
+            let delete = (up.0 + 1, up.1);
+            col[i] = if replace.0 <= insert.0 && replace.0 <= delete.0 { replace } else if delete.0 <= insert.0 { delete } else { insert };
+            diag = up;
+        }
+        let (distance, start) = col[pattern.len()];
+        if distance < best.0
+        {
+            best = (distance, start, j + 1);
+        }
+        // первое приемлемое уточняется, пока не ушли от него дальше длины наименования
+        match first
+        {
+            None if distance <= allowed => first = Some(((distance, start, j + 1), j)),
+            Some(((d, _, _), at)) if distance < d && j < at + pattern.len() => first = Some(((distance, start, j + 1), at)),
+            _ => (),
+        }
+    }
+    let (distance, start, end) = first.map_or(best, |f| f.0);
+    Found { similarity: 1.0 - distance as f32 / pattern.len() as f32, start, end }
+}
+
+/// Отличие: диапазоны символов в наименовании и во фрагменте страницы (пустой - символы отсутствуют)
+#[derive(Debug, PartialEq)]
+struct Difference
+{
+    pattern: (usize, usize),
+    text: (usize, usize),
+}
+
+/// Отличия `pattern` от `text` по выравниванию Левенштейна, близкие отличия объединяются
+fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
+{
+    let (n, m) = (pattern.len(), text.len());
+    let width = m + 1;
+    let mut d = vec![0u32; (n + 1) * width];
+    for i in 0..=n { d[i * width] = i as u32; }
+    for j in 0..=m { d[j] = j as u32; }
+    for i in 1..=n
+    {
+        for j in 1..=m
+        {
+            let replace = d[(i - 1) * width + j - 1] + u32::from(pattern[i - 1] != text[j - 1]);
+            d[i * width + j] = replace.min(d[(i - 1) * width + j] + 1).min(d[i * width + j - 1] + 1);
+        }
+    }
+    // обратный проход: true - символы совпали
+    let mut ops = Vec::with_capacity(n.max(m));
+    let (mut i, mut j) = (n, m);
+    while i > 0 || j > 0
+    {
+        let here = d[i * width + j];
+        if i > 0 && j > 0 && here == d[(i - 1) * width + j - 1] + u32::from(pattern[i - 1] != text[j - 1])
+        {
+            ops.push((pattern[i - 1] == text[j - 1], 1, 1));
+            i -= 1;
+            j -= 1;
+        }
+        else if i > 0 && here == d[(i - 1) * width + j] + 1
+        {
+            ops.push((false, 1, 0));
+            i -= 1;
+        }
+        else
+        {
+            ops.push((false, 0, 1));
+            j -= 1;
+        }
+    }
+    let mut result: Vec<Difference> = Vec::new();
+    let (mut pi, mut ti) = (0, 0);
+    for (same, dp, dt) in ops.into_iter().rev()
+    {
+        if !same
+        {
+            match result.last_mut()
+            {
+                Some(last) if pi - last.pattern.1 < DIFF_MERGE_GAP && ti - last.text.1 < DIFF_MERGE_GAP =>
+                {
+                    last.pattern.1 = pi + dp;
+                    last.text.1 = ti + dt;
+                }
+                _ => result.push(Difference { pattern: (pi, pi + dp), text: (ti, ti + dt) }),
+            }
+        }
+        pi += dp;
+        ti += dt;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    const DECREE: &str = "Постановление Правительства Российской Федерации от 25.11.2026 № 1576\n \"О внесении изменений в некоторые акты Правительства Российской Федерации\"";
+    const ORDER: &str = "Распоряжение Правительства Российской Федерации от 05.11.2026 № 3507-р";
+    const TREATY: &str = "Соглашение между Правительством Российской Федерации и Правительством Объединенной Республики Танзании о воздушном сообщении от 19 июня 2024 года\n(вступило в силу 12 мая 2026 года)";
+
+    /// первая страница постановления, как ее распознает модель (markdown, разрядка, перенос)
+    const DECREE_PAGE: &str = "# ПРАВИТЕЛЬСТВО РОССИЙСКОЙ ФЕДЕРАЦИИ\n\n**П О С Т А Н О В Л Е Н И Е**\n\nот 25 ноября 2026 г. № 1576\n\nМОСКВА\n\n**О внесении изменений в некоторые акты Пра-\nвительства Российской Федерации**\n\nПравительство Российской Федерации постановляет:";
+
+    struct Page(&'static str);
+    impl crate::PageTextSource for Page
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32) -> anyhow::Result<String>
+        {
+            Ok(self.0.to_owned())
+        }
+    }
+
+    /// источник, который нельзя вызывать
+    struct NoPages;
+    impl crate::PageTextSource for NoPages
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32) -> anyhow::Result<String>
+        {
+            panic!("страница не должна распознаваться")
+        }
+    }
+
+    fn card(complex_name: &str) -> PublicationDocumentCard
+    {
+        // from_str: даты в карточке десериализуются из заимствованной строки
+        let mut card: PublicationDocumentCard = serde_json::from_str(&serde_json::json!({
+            "eoNumber": "1", "hasSvg": false, "zipFileLength": null, "publishDateShort": "2026-01-01T00:00:00", "complexName": "",
+            "pagesCount": 3, "pdfFileLength": 0, "jdRegNumber": null, "jdRegDate": "", "title": "", "viewDate": "2026-01-01T00:00:00",
+            "id": "", "number": "", "documentTypeId": "", "signatoryAuthorityId": "", "documentDate": "2026-01-01T00:00:00"
+        }).to_string()).unwrap_or_else(|e| panic!("карточка документа изменилась, поправьте тест: {e}"));
+        card.complex_name = complex_name.to_owned();
+        card
+    }
+
+    #[test]
+    fn extracts_title()
+    {
+        assert_eq!(title(DECREE), Some("О внесении изменений в некоторые акты Правительства Российской Федерации"));
+        assert_eq!(title(ORDER), None);
+        assert!(title(TREATY).unwrap().ends_with("о воздушном сообщении"));
+        // приказ министерства: третья строка - регистрация в Минюсте
+        assert_eq!(title("Приказ Минтранса России от 05.11.2026 № 458\n \"Об утверждении Порядка\"\n(Зарегистрирован 23.11.2026 № 89235)"), Some("Об утверждении Порядка"));
+        assert_eq!(title(""), None);
+    }
+
+    #[tokio::test]
+    async fn statuses()
+    {
+        let cfg = TitleConfiguration::default();
+        let outcome = run(&Page(DECREE_PAGE), &card(DECREE), &cfg).await;
+        assert_eq!((outcome.status, outcome.details), (CheckStatus::Passed, Some(CheckDetails::Title { title_similarity: 1.0, differences: vec![] })));
+
+        let wrong = "Постановление от 25.11.2026 № 1576\n\"Об утверждении Правил предоставления субсидий из федерального бюджета\"";
+        assert_eq!(run(&Page(DECREE_PAGE), &card(wrong), &cfg).await.status, CheckStatus::Failed);
+
+        // без наименования страница не распознается
+        assert_eq!(run(&NoPages, &card(ORDER), &cfg).await.status, CheckStatus::Skipped);
+    }
+
+    fn normalize(text: &str) -> Vec<char>
+    {
+        Normalized::new(text).chars
+    }
+
+    fn similarity(pattern: &[char], text: &[char]) -> f32
+    {
+        find(pattern, text, 0.75).similarity
+    }
+
+    #[test]
+    fn shows_differences()
+    {
+        let title = "О внесении изменений в некоторые акты Правительства Российской Федерации";
+        let raw = "ПОСТАНОВЛЕНИЕ\n\n**О внесении изменеиий в некоторые\nакты Правительства Россиской Федерации**\n\nТекст";
+        let (expected, page) = (Normalized::new(title), Normalized::new(raw));
+        let found = find(&expected.chars, &page.chars, 0.75);
+        let diffs = differences(&expected.chars, &page.chars[found.start..found.end]);
+        let shown: Vec<_> = diffs.iter()
+            .map(|d| (expected.fragment(title, d.pattern), page.fragment(raw, (d.text.0 + found.start, d.text.1 + found.start))))
+            .collect();
+        assert_eq!(shown, [
+            ("внесении измене[н]ий в некоторые".to_owned(), "внесении измене[и]ий в некоторые".to_owned()),
+            ("Правительства Росси[й]ской Федерации".to_owned(), "Правительства Росси[]ской Федерации".to_owned()),
+        ]);
+    }
+
+    #[test]
+    fn title_repeated_in_text_uses_first_occurrence()
+    {
+        // наименование распознано с повтором, а ниже повторяется в тексте дословно
+        let title = normalize("О внесении изменения в Положение, утвержденное Указом от 12 июля 2000 г. № 1292");
+        let page = normalize("УКАЗ\nО внесении изменения в Положение, утвержденное утвержденное Указом от 12 июля 2000 г. № 1292\n1. Внести в Положение, утвержденное Указом от 12 июля 2000 г. № 1292, изменение");
+        let found = find(&title, &page, 0.75);
+        assert_eq!(page[found.start..found.start + 5].iter().collect::<String>(), "овнес");
+        assert!(found.similarity < 1.0);
+    }
+
+    #[tokio::test]
+    async fn warning_message_contains_differences()
+    {
+        let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
+        let page = "О внесении изменеиий в некоторые акты Правительства Российской Федерации";
+        let outcome = run(&Page(page), &card(DECREE), &cfg).await;
+        assert_eq!(outcome.status, CheckStatus::Warning);
+        assert!(outcome.message.as_deref().unwrap().contains("в карточке «внесении измене[н]ий в некоторые», на странице «внесении измене[и]ий в некоторые»"), "{:?}", outcome.message);
+        let Some(CheckDetails::Title { differences, .. }) = outcome.details else { panic!() };
+        assert_eq!(differences.len(), 1);
+    }
+
+    #[test]
+    fn similarity_tolerates_ocr_errors()
+    {
+        let title = normalize("О внесении изменений в некоторые акты Правительства Российской Федерации");
+        // ошибки распознавания и латинские буквы
+        let page = normalize("постановляет: О внeсении измeнений в нeкоторые aкты Правитeльства Российскои Фeдерации. Далее текст");
+        let s = similarity(&title, &page);
+        assert!(s > 0.95, "{s}");
+        let wrong = normalize("Об утверждении Правил предоставления субсидий из федерального бюджета");
+        assert!(similarity(&title, &wrong) < 0.6);
+    }
+
+    #[test]
+    fn normalizes()
+    {
+        assert_eq!(normalize("П О С Т А Н О В Л Е Н И Е").iter().collect::<String>(), "постановление");
+        assert_eq!(normalize("«Ёлка» из-\nменений № 339-ФЗ").iter().collect::<String>(), "елкаизменений339фз");
+    }
+
+    /// Проверка на страницах из кэша распознавания (таблица `pages` базы сервиса): CHECK_DB=law_summaries.sq3,
+    /// CHECK_SHIFT=1 - каждому документу дается complex_name соседнего, все проверки должны не пройти,
+    /// CHECK_PASS_SIMILARITY - верхняя граница warning_similarity (порог прохождения)
+    #[tokio::test]
+    #[ignore = "нужна база с распознанными страницами, запуск: CHECK_DB=... cargo test -p checker-core cached_pages -- --ignored --nocapture"]
+    async fn cached_pages()
+    {
+        use sqlx::Row;
+        use std::collections::HashMap;
+
+        struct Cached(HashMap<String, String>);
+        impl crate::PageTextSource for Cached
+        {
+            async fn page_text(&self, card: &PublicationDocumentCard, _: u32) -> anyhow::Result<String>
+            {
+                self.0.get(&card.eo_number).cloned().ok_or_else(|| anyhow::anyhow!("первая страница не распознана"))
+            }
+        }
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", std::env::var("CHECK_DB").unwrap())).await.unwrap();
+        let docs = sqlx::query("SELECT d.eo_number, d.complex_name, p.text FROM documents d JOIN pages p ON p.eo_number = d.eo_number AND p.page = 1 ORDER BY d.eo_number")
+            .fetch_all(&pool).await.unwrap();
+        let texts = Cached(docs.iter().map(|r| (r.get(0), r.get(2))).collect());
+        // CHECK_PASS_SIMILARITY=0.99 - посмотреть отличия у документов с ошибками распознавания
+        let mut cfg = TitleConfiguration::default();
+        if let Some(pass) = std::env::var("CHECK_PASS_SIMILARITY").ok().and_then(|s| s.parse().ok())
+        {
+            cfg.warning_similarity[1] = pass;
+        }
+        let shift: usize = std::env::var("CHECK_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let names: Vec<String> = docs.iter().map(|r| r.get(1)).collect();
+        for (i, row) in docs.iter().enumerate()
+        {
+            let mut card = card(&names[(i + shift) % names.len()]);
+            card.eo_number = row.get(0);
+            let outcome = run(&texts, &card, &cfg).await;
+            println!("{} {:?} {:?} {:?}\n  {}", card.eo_number, outcome.status, outcome.message, outcome.details, card.complex_name.lines().next().unwrap_or(""));
+        }
+    }
+}

@@ -1,10 +1,7 @@
 #[cfg(test)]
 mod logger;
 mod database;
-mod recognition;
-mod publication_service;
 pub mod configuration;
-mod ai_service;
 mod requisites;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -16,9 +13,9 @@ pub use shared::Document;
 pub use configuration::CoreConfiguration;
 use shared::{DateState, DocumentStatus, SseMessage};
 use tokio::sync::oneshot;
-use publication_client::{PublicationDocumentCard, ReqwestPublicationApiClient};
-pub use publication_service::PublicationService;
-pub use ai_service::{AiService, ChatCompletionRequest, Completion, MessageWithContent};
+use publication_core::{PortalService, PublicationDocumentCard};
+pub use ai_core::{AiService, ChatCompletionRequest, Completion, MessageWithContent, Priority};
+use ai_core::{PAGE_MAX_TOKENS, SUMMARY_MAX_TOKENS};
 use tracing::{error, info, warn};
 use utilites::Date;
 
@@ -53,7 +50,7 @@ struct PendingDocument
 
 pub struct SummarizationService
 {
-    pub publication_service: PublicationService<ReqwestPublicationApiClient>,
+    publication_service: Arc<PortalService>,
     events_stream: tokio::sync::broadcast::Sender<SseMessage>,
     /// текущий прогресс обработки, отправляется клиенту сразу при подписке
     progress: std::sync::Mutex<ProgressState>,
@@ -65,14 +62,14 @@ pub struct SummarizationService
 
 impl SummarizationService
 {
-    pub fn new(config: Arc<CoreConfiguration>) -> Self
+    /// `ai_service` и `publication_service` общие с другими подсервисами: очередь к llama и приоритеты работают
+    /// только если все подсервисы используют клоны одного `AiService`
+    /// Возвращается после инициализации базы, ошибка базы - ошибка запуска сервиса
+    pub async fn new(config: Arc<CoreConfiguration>, ai_service: AiService, publication_service: Arc<PortalService>) -> anyhow::Result<Self>
     {
-        let client  = ReqwestPublicationApiClient::new(config.publication.api_url.clone(), config.publication.base_url.clone());
-        let publication_service = PublicationService::new(client, config.clone());
-        let ai_service = ai_service::AiService::new(config.clone());
         let (db_sender, db_receiver) = tokio::sync::mpsc::channel(16);
-        start_database_service(db_receiver, config.storage.database.clone());
-        Self
+        start_database_service(db_receiver, &config.storage.database).await?;
+        Ok(Self
         {
             publication_service,
             databse_service: db_sender,
@@ -80,7 +77,7 @@ impl SummarizationService
             configuration: config,
             events_stream: tokio::sync::broadcast::channel(100).0,
             progress: std::sync::Mutex::new(ProgressState::default()),
-        }
+        })
     }
     /// Подписка на события сервиса. Вместе с подпиской возвращается текущий прогресс обработки,
     /// чтобы клиент подключившийся посреди обработки сразу ее видел
@@ -171,6 +168,8 @@ impl SummarizationService
         {
             return;
         }
+        // суммаризация в приоритете: пока обрабатывается пачка, low-задачи (проверки) стоят на паузе
+        let _session = self.ai_service.high_priority_session();
         self.send_progress(SseMessage::DocsProgressInfo { count: count as i32, progress: 0 });
         for (i, doc) in documents.into_iter().enumerate()
         {
@@ -255,11 +254,11 @@ impl SummarizationService
     {
         let context_size = self.ai_service.context_size().await?;
         // 10% запаса на разметку чата и неточность подсчета, плюс место под инструкцию и ответ
-        let context_limit = (context_size / 10 * 9).saturating_sub(SUMMARY_PROMPT_TOKENS + ai_service::SUMMARY_MAX_TOKENS as usize);
+        let context_limit = (context_size / 10 * 9).saturating_sub(SUMMARY_PROMPT_TOKENS + SUMMARY_MAX_TOKENS as usize);
         let budget = context_limit.min(self.configuration.ai.fragment_tokens);
         // фрагмент должен вмещать хотя бы две страницы или два пересказа (каждый не больше лимита ответа),
         // иначе объединение пересказов не будет сокращать их количество
-        if budget < 2 * ai_service::PAGE_MAX_TOKENS.max(ai_service::SUMMARY_MAX_TOKENS) as usize
+        if budget < 2 * PAGE_MAX_TOKENS.max(SUMMARY_MAX_TOKENS) as usize
         {
             return Err(anyhow!("Слишком маленький контекст модели ({} токенов) для обработки документов", context_size));
         }
@@ -355,22 +354,41 @@ impl SummarizationService
         Ok(requisites::ensure_requisites(&card.complex_name, summary))
     }
 
+    /// Распознанный текст страницы для других подсервисов: из кэша, иначе распознается моделью с приоритетом
+    /// `priority` и сохраняется в кэш (суммаризация документа потом его использует)
+    pub async fn page_text(&self, card: &PublicationDocumentCard, page: u32, priority: Priority) -> anyhow::Result<String>
+    {
+        let (tx, rx) = oneshot::channel();
+        self.databse_service.send(DbCommand::GetPage { eo_number: card.eo_number.clone(), page: i64::from(page), respond: tx }).await?;
+        if let Some(cached) = rx.await??
+        {
+            return Ok(cached.text);
+        }
+        let ai = self.ai_service.with_priority(priority);
+        Ok(self.recognize_page_with(&ai, card, page).await?.0)
+    }
+
     /// Скачивает и распознает страницу, при ошибке повторяет один раз. Результат сохраняется в БД
     async fn recognize_page(&self, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<(String, usize)>
     {
-        let completion = match self.try_recognize_page(card, page).await
+        self.recognize_page_with(&self.ai_service, card, page).await
+    }
+
+    async fn recognize_page_with(&self, ai: &AiService, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<(String, usize)>
+    {
+        let completion = match self.try_recognize_page(ai, card, page).await
         {
             Ok(completion) => completion,
             Err(e) =>
             {
                 warn!("Ошибка распознавания страницы {} документа {}, повтор через 10 сек: {:#}", page, card.eo_number, e);
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                self.try_recognize_page(card, page).await?
+                self.try_recognize_page(ai, card, page).await?
             }
         };
         if completion.truncated
         {
-            warn!("Страница {} документа {} распознана не полностью: ответ обрезан по лимиту в {} токенов", page, card.eo_number, ai_service::PAGE_MAX_TOKENS);
+            warn!("Страница {} документа {} распознана не полностью: ответ обрезан по лимиту в {} токенов", page, card.eo_number, PAGE_MAX_TOKENS);
         }
         let tokens = completion.usage.completion_tokens as usize;
         // ошибка сохранения в кэш не мешает обработке документа
@@ -379,11 +397,11 @@ impl SummarizationService
         Ok((completion.content, tokens))
     }
 
-    async fn try_recognize_page(&self, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<Completion>
+    async fn try_recognize_page(&self, ai: &AiService, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<Completion>
     {
         let png = self.publication_service.get_png(&card.id, page).await?;
-        let image = recognition::bytes_to_base64url(&png);
-        self.ai_service.recognize_image(&image, OCR_PROMPT, Some(0.0)).await
+        let image = ai_core::png_data_url(&png);
+        ai.recognize_image(&image, OCR_PROMPT, Some(0.0)).await
     }
 
     async fn save_page(&self, eo_number: &str, page: u32, text: &str, tokens: usize) -> anyhow::Result<()>
@@ -583,7 +601,7 @@ impl SummarizationService
 //                     for page in 1..=card.pages_count
 //                     {
 //                         let png = publication_service.get_png(&card.id, page).await?;
-//                         let image = recognition::bytes_to_base64url(&png);
+//                         let image = ai_core::png_data_url(&png);
 //                         let text = ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0)).await.unwrap();
 //                         texts.push_str(&text);
 //                         info!("Fetched PNG for document {} page {}: {} bytes", card.id, page, png.len());
@@ -631,10 +649,8 @@ impl SummarizationService
 mod tests
 {
     use super::*;
-    use crate::{ai_service::MessageWithContent, configuration::test_configuration};
-    use crate::publication_service::PublicationService;
+    use crate::configuration::test_configuration;
     use arc_swap::ArcSwap;
-    use publication_client::ReqwestPublicationApiClient;
     use tracing::info;
 use utilites::Date;
     use std::sync::Arc;
@@ -680,20 +696,19 @@ use utilites::Date;
     async fn test_recognition()
     {
         crate::logger::init();
-        let mock_client = ReqwestPublicationApiClient::default();
         let config = ArcSwap::new(Arc::new(test_configuration()));
-        let service = PublicationService::new(mock_client, config.load().clone());
+        let service = PortalService::create_reqwest_service(publication_core::test_configuration());
         let date = Date::parse("24-06-2026").unwrap();
         let result = service.search_documents(&date).await.unwrap();
         info!("Fetched {} documents for date {}", result.len(), date);
-        let ai_service = ai_service::AiService::new(config.load().clone());
+        let ai_service = AiService::new(config.load().ai.clone());
         for doc in result
         {
             let mut texts = String::new();
             for page in 1..=doc.pages_count
             {
                 let png = service.get_png(&doc.id, page).await.unwrap();
-                let image = recognition::bytes_to_base64url(&png);
+                let image = ai_core::png_data_url(&png);
                 let text = ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0)).await.unwrap().content;
                 std::fs::write(format!("document_{}_page_{}.png", doc.number, page), &png).unwrap();
                 std::fs::write(format!("document_{}_page_{}.md", doc.number, page), &text).unwrap();

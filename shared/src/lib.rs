@@ -19,7 +19,16 @@ pub mod routes
     pub const DOCUMENTS_UPDATE: &str = v1!("/documents/update");
     /// GET, SSE-поток [`SseMessage`](super::SseMessage)
     pub const EVENTS: &str = v1!("/events");
+    /// POST [`RunChecksRequest`](super::RunChecksRequest) -> [`RunChecksResponse`](super::RunChecksResponse), проверка ставится в очередь
+    pub const CHECKS_RUN: &str = v1!("/checks/run");
+    /// GET -> [`CheckReportsResponse`](super::CheckReportsResponse), отчеты за срок хранения
+    pub const CHECKS_REPORTS: &str = v1!("/checks/reports");
+    /// POST [`CheckReportRequest`](super::CheckReportRequest) -> [`CheckReportResponse`](super::CheckReportResponse)
+    pub const CHECKS_REPORT: &str = v1!("/checks/report");
 }
+
+mod checks;
+pub use checks::*;
 
 #[derive(Deserialize, Serialize)]
 pub struct PageRequest

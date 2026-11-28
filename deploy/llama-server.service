@@ -1,0 +1,59 @@
+# systemd-юнит llama.cpp сервера с моделью для суммаризации (ставится на машину с GPU).
+# Адрес сервера прописывается в config.toml сервиса суммаризации: [ai] url = "http://<хост>:8080"
+# Установка:
+#   llama-server собран с CUDA и лежит в /usr/local/bin/llama-server
+#   модель и mmproj лежат в /var/lib/llama/models/qwen3.6-35_a3b_q4/
+#   sudo cp llama-server.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now llama-server
+# Логи: journalctl -u llama-server -f
+#
+# Параметры:
+#   --mmproj                  визуальный декодер: страницы документов отправляются картинками
+#   -c 131072                 контекст: фрагмент текста ограничен ai.fragment_tokens (100k) в config.toml сервиса,
+#                             при увеличении fragment_tokens контекст нужно увеличить соответственно
+#   -ctk/-ctv q8_0, -fa 1     KV-кэш q8_0 с flash attention: почти без потерь точности (q4_0 искажает длинный контекст)
+#   -b 2048, -ub 1024         крупный ubatch ускоряет обработку промпта при экспертах на CPU (-ncmoe)
+#   --repeat-penalty 1.0      без штрафа: в юридическом тексте повторы (статья, пункт, номера) нормальны,
+#                             для саммари штраф задается в config.toml (ai.summary_repeat_penalty)
+#   -ngl 99, -ncmoe 3         все слои на GPU, эксперты первых 3 MoE-слоев на CPU
+#   -np 1                     один слот: сервис опрашивает /slots и берет статус занятости из него
+#   --ctx-checkpoints 0       без чекпоинтов контекста, экономия памяти
+[Unit]
+Description=Llama.cpp Server
+After=network.target
+
+[Service]
+User=admin
+# Даем процессу доступ к видео-устройствам ядра
+SupplementaryGroups=video render
+Environment="CUDA_VISIBLE_DEVICES=0"
+Environment="LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib"
+# Лимит мощности GPU (штатный 350 Вт): без него под нагрузкой карта перегревается
+# и BMC аварийно выключает машину (SEL: Chassis SysHealth_Stat Non-recoverable).
+# "+" - команды выполняются от root, хотя сервис запущен под User
+ExecStartPre=+/usr/bin/nvidia-smi -pm 1
+ExecStartPre=+/usr/bin/nvidia-smi -pl 300
+ExecStart=/usr/local/bin/llama-server \
+    -m /var/lib/llama/models/qwen3.6-35_a3b_q4/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+    --mmproj /var/lib/llama/models/qwen3.6-35_a3b_q4/mmproj-F16.gguf \
+    --host 0.0.0.0 \
+    --port 8080 \
+    -c 131072 \
+    --reasoning off \
+    --repeat-penalty 1.0 \
+    --ctx-checkpoints 0 \
+    -fa 1 \
+    -ctk q8_0 \
+    -ctv q8_0 \
+    -b 2048 \
+    -ub 1024 \
+    -ngl 99 \
+    -ncmoe 3 \
+    --no-mmap \
+    -np 1 \
+    --image-min-tokens 1024
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

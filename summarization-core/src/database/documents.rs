@@ -87,7 +87,7 @@ impl DocumentsTable
 {
      fn create_code() -> &'static str 
     {
-        "BEGIN;
+        "BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS documents (
         eo_number TEXT NOT NULL,
         doc_id TEXT NOT NULL,

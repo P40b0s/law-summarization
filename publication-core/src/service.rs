@@ -1,19 +1,17 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use publication_client::{PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient};
 use utilites::Date;
 
-use crate::configuration::CoreConfiguration;
+use crate::configuration::PublicationConfiguration;
 
 pub struct PublicationService<T: PublicationApiClient>
 {
     client: T,
-    configuration: Arc<CoreConfiguration>
+    configuration: PublicationConfiguration,
 }
 impl<T: PublicationApiClient> PublicationService<T>
 {
-    pub fn new(client: T, configuration: Arc<CoreConfiguration>) -> Self
+    pub fn new(client: T, configuration: PublicationConfiguration) -> Self
     {
         Self
         {
@@ -21,12 +19,23 @@ impl<T: PublicationApiClient> PublicationService<T>
             configuration
         }
     }
-    pub fn create_reqwest_service(configuration: Arc<CoreConfiguration>) -> PublicationService<ReqwestPublicationApiClient> 
+    pub fn configuration(&self) -> &PublicationConfiguration
     {
-        let client = ReqwestPublicationApiClient::new(configuration.publication.api_url.clone(), configuration.publication.base_url.clone());
+        &self.configuration
+    }
+}
+
+impl PublicationService<ReqwestPublicationApiClient>
+{
+    pub fn create_reqwest_service(configuration: PublicationConfiguration) -> Self
+    {
+        let client = ReqwestPublicationApiClient::new(configuration.api_url.clone(), configuration.base_url.clone());
         PublicationService::new(client, configuration)
     }
+}
 
+impl<T: PublicationApiClient> PublicationService<T>
+{
 
     pub async fn fetch_document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
     {
@@ -41,7 +50,7 @@ impl<T: PublicationApiClient> PublicationService<T>
     pub async fn search_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
-        for signatory in &self.configuration.publication.signatories
+        for signatory in &self.configuration.signatories
         {
             let docs = self.client.search_documents(date, &signatory.id().to_owned(), None).await.unwrap_or_else(|e| {
                 tracing::error!("Failed to search documents for date {} and signatory {}: {}", date, signatory.id(), e);
@@ -65,21 +74,20 @@ impl<T: PublicationApiClient> PublicationService<T>
 mod tests
 {
     use super::*;
-    use crate::configuration::test_configuration;
-    use crate::publication_service::PublicationService;
-    use arc_swap::ArcSwap;
-use publication_client::ReqwestPublicationApiClient;
-use tracing::info;
-    use std::sync::Arc;
+    use crate::test_configuration;
+    use tracing::info;
+
+    fn service() -> PublicationService<ReqwestPublicationApiClient>
+    {
+        let _ = tracing_subscriber::fmt().try_init();
+        PublicationService::new(ReqwestPublicationApiClient::default(), test_configuration())
+    }
 
     #[tokio::test]
     #[ignore = "ходит на pravo.gov.ru, запуск: cargo test -- --ignored"]
     async fn test_fetch_document() 
     {
-        crate::logger::init();
-        let mock_client = ReqwestPublicationApiClient::default();
-        let config = ArcSwap::new(Arc::new(test_configuration()));
-        let service = PublicationService::new(mock_client, config.load().clone());
+        let service = service();
         let date = Date::parse("22-05-2026").unwrap();
         let result = service.search_documents(&date).await.unwrap();
         info!("Fetched {} documents for date {}", result.len(), date);
@@ -89,10 +97,7 @@ use tracing::info;
     #[ignore = "ходит на pravo.gov.ru, запуск: cargo test -- --ignored"]
     async fn test_get_png() 
     {
-        crate::logger::init();
-        let mock_client = ReqwestPublicationApiClient::default();
-        let config = ArcSwap::new(Arc::new(test_configuration()));
-        let service = PublicationService::new(mock_client, config.load().clone());
+        let service = service();
         let date = Date::parse("22-05-2026").unwrap();
         let result = service.search_documents(&date).await.unwrap();
         info!("Fetched {} documents for date {}", result.len(), date);

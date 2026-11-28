@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use reqwest::Client;
 use tracing::{error, warn};
 
-use crate::configuration::CoreConfiguration;
+use crate::{configuration::AiConfiguration, scheduler::{HighPrioritySession, Priority, PriorityGate}};
 
 
 
@@ -78,27 +78,51 @@ pub struct Completion
     pub usage: Usage,
 }
 
-/// AI сервис для отправки запросов к OpenAI-подобному API
+/// AI сервис для отправки запросов к OpenAI-подобному API.
+/// Клонирование дешевое: клиент, настройки и очередь к слотам llama общие для всех клонов
 #[derive(Clone)]
 pub struct AiService {
+    inner: Arc<Inner>,
+    priority: Priority,
+}
+
+struct Inner {
     client: Client,
-    model: String,
-    configuration: Arc<CoreConfiguration>,
+    configuration: AiConfiguration,
+    gate: Arc<PriorityGate>,
 }
 
 impl AiService {
-    /// Создать новый сервис
-    pub fn new(configuration: Arc<CoreConfiguration>) -> Self {
+    /// Создать новый сервис, запросы по умолчанию с приоритетом `High`
+    pub fn new(configuration: AiConfiguration) -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(configuration.ai.request_timeout_sec))
+            .timeout(Duration::from_secs(configuration.request_timeout_sec))
             .build()
             .expect("Failed to build AI http client");
+        let gate = Arc::new(PriorityGate::new(configuration.parallel));
         Self {
-            client,
-            model: configuration.ai.model.clone(),
-            configuration,
+            inner: Arc::new(Inner { client, configuration, gate }),
+            priority: Priority::High,
         }
+    }
+
+    /// Хэндл к той же модели с другим приоритетом запросов
+    pub fn with_priority(&self, priority: Priority) -> Self {
+        Self { inner: Arc::clone(&self.inner), priority }
+    }
+
+    pub fn priority(&self) -> Priority {
+        self.priority
+    }
+
+    /// Ставит low-запросы на паузу, пока сессия жива (между запросами тоже)
+    pub fn high_priority_session(&self) -> HighPrioritySession {
+        self.inner.gate.open_session()
+    }
+
+    pub fn configuration(&self) -> &AiConfiguration {
+        &self.inner.configuration
     }
 
     /// Распознать текст с изображения
@@ -131,7 +155,7 @@ impl AiService {
         };
 
         let request = ChatCompletionRequest {
-            model: self.model.clone(),
+            model: self.inner.configuration.model.clone(),
             messages: vec![message],
             temperature: temperature.or(Some(0.0)),
             max_tokens: Some(PAGE_MAX_TOKENS),
@@ -157,11 +181,11 @@ impl AiService {
         temperature: Option<f32>,
     ) -> Result<Completion> {
         let request = ChatCompletionRequest {
-            model: self.model.clone(),
+            model: self.inner.configuration.model.clone(),
             messages,
             temperature: temperature.or(Some(0.0)),
             max_tokens: Some(SUMMARY_MAX_TOKENS),
-            repeat_penalty: self.configuration.ai.summary_repeat_penalty,
+            repeat_penalty: self.inner.configuration.summary_repeat_penalty,
         };
         let completion = self.send(&request).await?;
         if completion.truncated
@@ -186,8 +210,9 @@ impl AiService {
 
     async fn send(&self, request: &ChatCompletionRequest) -> Result<Completion>
     {
-        let url = format!("{}/v1/chat/completions", self.configuration.ai.url);
-        let response = self.client
+        let _slot = self.inner.gate.acquire(self.priority).await;
+        let url = format!("{}/v1/chat/completions", self.inner.configuration.url);
+        let response = self.inner.client
             .post(&url)
             .json(request)
             .send()
@@ -232,8 +257,9 @@ impl AiService {
         &self,
     ) -> Result<SlotsStatus> {
 
-        let url = format!("{}/slots", self.configuration.ai.url);
-        let mut response: Vec<SlotsStatus> = self.client
+        // статус не занимает слот модели и не ждет очереди
+        let url = format!("{}/slots", self.inner.configuration.url);
+        let mut response: Vec<SlotsStatus> = self.inner.client
             .get(&url)
             .timeout(Duration::from_secs(5))
             .send()
