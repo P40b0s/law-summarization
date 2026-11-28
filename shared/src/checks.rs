@@ -202,6 +202,14 @@ pub struct CancelCheckRequest
     pub id: i64,
 }
 
+/// Продолжение прерванного или отмененного отчета с места остановки (проверенные документы пропускаются).
+/// Ход - событиями [`SseMessage::CheckReportUpdate`](crate::SseMessage::CheckReportUpdate)
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ResumeCheckRequest
+{
+    pub id: i64,
+}
+
 /// Удаление завершенного отчета вместе с результатами, всем клиентам приходит событие
 /// [`SseMessage::CheckReportDeleted`](crate::SseMessage::CheckReportDeleted)
 #[derive(Debug, Deserialize, Serialize)]
@@ -255,7 +263,8 @@ pub struct CheckerSettings
 #[serde(default)]
 pub struct BlankPageSettings
 {
-    /// пиксель темнее (яркость 0-255) считается "чернилами"
+    /// пиксель темнее (яркость 0-255) считается "чернилами". Портал сводит страницы к 16-цветной палитре
+    /// с уровнями серого 128 и 192: бледный скан - текст серым 128, поэтому порог выше 128, но ниже 149
     pub ink_threshold: u8,
     /// страница пустая, если доля чернил меньше (0.0002 = 0.02% площади)
     pub min_ink_ratio: f32,
@@ -273,7 +282,7 @@ impl Default for BlankPageSettings
     {
         Self
         {
-            ink_threshold: 128,
+            ink_threshold: 140,
             min_ink_ratio: 0.0002,
             margin_percent: 5,
             mark_max_width_percent: 8.0,

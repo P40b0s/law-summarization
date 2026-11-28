@@ -49,6 +49,9 @@ class ChecksService
     CancelCheckRequest(id: id).sendSignalToRust();
   }
 
+  ///Продолжение прерванного или отмененного отчета с места остановки
+  void resume(int id) => ResumeCheckRequest(id: id).sendSignalToRust();
+
   ///Подбираемые параметры проверок, ответ - [CheckerSettingsResponse]
   void requestSettings() => CheckerSettingsRequest().sendSignalToRust();
 

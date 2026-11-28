@@ -88,7 +88,7 @@ mod tests
         let config: Config = serde_json::from_str(r#"{"checker": {"run_at": "03:30", "blank_page": {"min_ink_ratio": 0.001}}}"#).unwrap();
         assert_eq!(config.checker.run_at, NaiveTime::from_hms_opt(3, 30, 0).unwrap());
         assert_eq!(config.checker.blank_page.min_ink_ratio, 0.001);
-        assert_eq!(config.checker.blank_page.ink_threshold, 128);
+        assert_eq!(config.checker.blank_page.ink_threshold, 140);
         assert_eq!(config.checker.retro_days, 5);
         let mut errors = Vec::new();
         config.checker.validate(&mut errors);

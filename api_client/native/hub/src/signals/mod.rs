@@ -269,6 +269,40 @@ pub struct ServicePagesProgress
     pub progress: i32,
 }
 
+/// Метрики видеокарт машины с моделью (из SSE, раз в 10 сек)
+#[derive(Serialize, RustSignal)]
+pub struct GpuStatsUpdated
+{
+    pub gpus: Vec<GpuInfo>,
+    /// экспортер метрик не ответил
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, SignalPiece)]
+pub struct GpuInfo
+{
+    pub name: String,
+    pub temperature_c: f32,
+    pub utilization_percent: f32,
+    pub memory_used_mb: u32,
+    pub memory_total_mb: u32,
+    pub power_w: f32,
+    pub power_limit_w: Option<f32>,
+    pub fan_percent: Option<f32>,
+}
+impl From<shared::GpuInfo> for GpuInfo
+{
+    fn from(v: shared::GpuInfo) -> Self
+    {
+        Self
+        {
+            name: v.name, temperature_c: v.temperature_c, utilization_percent: v.utilization_percent,
+            memory_used_mb: v.memory_used_mb, memory_total_mb: v.memory_total_mb, power_w: v.power_w,
+            power_limit_w: v.power_limit_w, fan_percent: v.fan_percent,
+        }
+    }
+}
+
 #[derive(Serialize, RustSignal)]
 pub struct ServiceHealth
 {

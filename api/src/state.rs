@@ -10,4 +10,6 @@ pub struct AppState
     pub publication_service: Arc<PortalService>,
     pub checker_service: Arc<CheckerService<PortalService, RecognizedPages>>,
     pub settings_service: SettingsService,
+    /// последние метрики GPU (`SseMessage::GpuStats`), `None` - еще не было или не настроено
+    pub gpu: tokio::sync::watch::Receiver<Option<shared::SseMessage>>,
 }

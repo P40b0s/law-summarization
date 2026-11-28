@@ -279,6 +279,28 @@ mod tests
     }
 
     #[test]
+    fn pale_scan_is_not_blank()
+    {
+        // портал сводит страницу к 16-цветной палитре: бледный скан (документ 0801202611230001) - текст серым 128,
+        // ореол светло-серым 192
+        let mut pixels = page(0, 0);
+        for (i, (x, y)) in [(100, 150), (100, 200), (100, 250), (100, 300)].into_iter().enumerate()
+        {
+            for row in y..y + 10
+            {
+                pixels[row * W + x..row * W + x + 400].fill(128);
+                pixels[(row + 10) * W + x..(row + 10) * W + x + 400].fill(if i % 2 == 0 { 192 } else { 250 });
+            }
+        }
+        let ink = analyze(&pixels, ColorSpace::Luma);
+        assert!(!ink.is_blank(&BlankPageConfiguration::default()), "{ink:?}");
+        // светло-серый фон скана (192) - не текст
+        let mut background = page(0, 0);
+        background[W * 100..W * 700].fill(192);
+        assert!(analyze(&background, ColorSpace::Luma).is_blank(&BlankPageConfiguration::default()));
+    }
+
+    #[test]
     fn page_number_only_is_blank()
     {
         let cfg = BlankPageConfiguration::default();
@@ -322,17 +344,29 @@ mod tests
         assert!(page_ink(b"not a png", &BlankPageConfiguration::default()).is_err());
     }
 
-    /// Доля чернил по страницам реальных документов - для подбора порогов. Дата: CHECK_DATE=2026-11-25
+    /// Доля чернил по страницам реальных документов - для подбора порогов. Дата: CHECK_DATE=2026-11-25,
+    /// документы: CHECK_EO="0801202611230001 ..." (иначе первые CHECK_DOCS=8 до 40 страниц), порог: INK_THRESHOLD=160
     #[tokio::test]
     #[ignore = "ходит на pravo.gov.ru, запуск: cargo test -p checker-core real_pages -- --ignored --nocapture"]
     async fn real_pages()
     {
         let source = publication_core::PortalService::create_reqwest_service(publication_core::test_configuration());
         let date: chrono::NaiveDate = std::env::var("CHECK_DATE").unwrap_or_else(|_| "2026-11-25".to_owned()).parse().unwrap();
-        let cfg = BlankPageConfiguration::default();
+        let mut cfg = BlankPageConfiguration::default();
+        if let Ok(threshold) = std::env::var("INK_THRESHOLD") { cfg.ink_threshold = threshold.parse().unwrap(); }
+        let eo = std::env::var("CHECK_EO").unwrap_or_default();
+        let limit: usize = std::env::var("CHECK_DOCS").map(|n| n.parse().unwrap()).unwrap_or(8);
         let docs = source.documents(date).await.unwrap();
-        println!("{} документов за {}", docs.len(), date);
-        for doc in docs.iter().filter(|d| d.pages_count <= 40).take(8)
+        println!("{} документов за {}, ink_threshold {}", docs.len(), date, cfg.ink_threshold);
+        let selected: Vec<_> = if eo.is_empty()
+        {
+            docs.iter().filter(|d| d.pages_count <= 40).take(limit).collect()
+        }
+        else
+        {
+            docs.iter().filter(|d| eo.split_whitespace().any(|e| e == d.eo_number)).collect()
+        };
+        for doc in selected
         {
             let started = std::time::Instant::now();
             let mut ratios = Vec::new();

@@ -33,6 +33,9 @@ pub mod routes
     /// POST [`DeleteCheckReportRequest`](super::DeleteCheckReportRequest) -> 204, 404 - нет отчета,
     /// 400 - отчет в очереди или выполняется
     pub const CHECKS_DELETE: &str = v1!("/checks/delete");
+    /// POST [`ResumeCheckRequest`](super::ResumeCheckRequest) -> 202, 404 - нет отчета,
+    /// 400 - отчет не прерван и не отменен
+    pub const CHECKS_RESUME: &str = v1!("/checks/resume");
     /// GET -> [`CheckerSettings`](super::CheckerSettings), подбираемые параметры проверок
     pub const CHECKS_SETTINGS: &str = v1!("/checks/settings");
     /// POST [`CheckerSettings`](super::CheckerSettings) -> [`CheckerSettings`](super::CheckerSettings),
@@ -189,7 +192,29 @@ pub enum SseMessage
     CheckReportDeleted
     {
         id: i64
+    },
+    /// Метрики видеокарт машины с моделью (раз в 10 сек, если задан `gpu.metrics_url`). Последнее значение
+    /// отправляется и сразу при подключении
+    GpuStats
+    {
+        gpus: Vec<GpuInfo>,
+        /// экспортер не ответил, `gpus` пуст
+        error: Option<String>,
     }
+}
+
+/// Состояние одной видеокарты
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+pub struct GpuInfo
+{
+    pub name: String,
+    pub temperature_c: f32,
+    pub utilization_percent: f32,
+    pub memory_used_mb: u32,
+    pub memory_total_mb: u32,
+    pub power_w: f32,
+    pub power_limit_w: Option<f32>,
+    pub fan_percent: Option<f32>,
 }
 
 

@@ -22,6 +22,17 @@ pub struct Configuration
     pub storage: StorageConfiguration,
     #[serde(default)]
     pub checker: CheckerConfiguration,
+    #[serde(default)]
+    pub gpu: GpuConfiguration,
+}
+
+/// `[gpu]` - метрики видеокарт машины с моделью
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct GpuConfiguration
+{
+    /// адрес метрик nvidia_gpu_exporter (`http://<хост>:9835/metrics`), без адреса метрики не собираются
+    pub metrics_url: Option<String>,
 }
 
 /// `[server]` - HTTP API
@@ -86,6 +97,10 @@ impl Configuration
         let mut errors = self.core().validate();
         self.publication.validate(&mut errors);
         self.checker.validate(&mut errors);
+        if self.gpu.metrics_url.as_ref().is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://"))
+        {
+            errors.push("gpu.metrics_url должен начинаться с http:// или https://".to_owned());
+        }
         errors
     }
 

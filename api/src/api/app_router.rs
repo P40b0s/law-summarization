@@ -1,8 +1,8 @@
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
-use checker_core::{Cancel, Delete, CheckerEvent, Recheck};
-use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, CheckReportRequest, DeleteCheckReportRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
+use checker_core::{Cancel, Delete, Resume, CheckerEvent, Recheck};
+use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, state::AppState};
@@ -21,6 +21,7 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_CANCEL, post(cancel_check))
         .route(routes::CHECKS_RECHECK, post(recheck_document))
         .route(routes::CHECKS_DELETE, post(delete_check_report))
+        .route(routes::CHECKS_RESUME, post(resume_check))
         .route(routes::CHECKS_SETTINGS, get(get_checker_settings))
         .route(routes::CHECKS_SETTINGS_SAVE, post(save_checker_settings))
         .with_state(app_state)
@@ -128,6 +129,20 @@ pub async fn cancel_check(
     }
 }
 
+/// Продолжение прерванного или отмененного отчета, ход - событиями `CheckReportUpdate`
+pub async fn resume_check(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<ResumeCheckRequest>)
+-> Result<Response<Body>, AppError>
+{
+    match app_state.checker_service.resume(req.id).await?
+    {
+        Resume::Queued => Ok(StatusCode::ACCEPTED.into_response()),
+        Resume::NotFound => Err(AppError::NotFound(format!("отчет проверки {}", req.id))),
+        Resume::NotResumable(status) => Err(AppError::BadRequest(format!("отчет проверки {} не прерван и не отменен: {}", req.id, status.as_str()))),
+    }
+}
+
 pub async fn get_checker_settings(State(app_state): State<Arc<AppState>>) -> Json<CheckerSettings>
 {
     Json(app_state.settings_service.checker())
@@ -186,7 +201,9 @@ async fn sse_handler(
             CheckerEvent::Rechecked(recheck) => SseMessage::DocumentRechecked { recheck },
             CheckerEvent::Deleted(id) => SseMessage::CheckReportDeleted { id },
         }));
-    let stream = summarization.merge(checks).map(|sse_message|
+    // последнее значение сразу, затем каждое обновление
+    let gpu = tokio_stream::wrappers::WatchStream::new(app_state.gpu.clone()).filter_map(|message| message);
+    let stream = summarization.merge(checks).merge(gpu).map(|sse_message|
     {
         Ok(Event::default()
             .event(SseMessageType::Info)

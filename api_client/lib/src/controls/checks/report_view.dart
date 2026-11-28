@@ -217,7 +217,7 @@ class _ResultRow extends StatelessWidget
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  similarity == null ? checkLabel(result.check) : '${checkLabel(result.check)}: совпадение ${(similarity * 100).toStringAsFixed(0)}%',
+                  similarity == null ? checkLabel(result.check) : '${checkLabel(result.check)}: совпадение ${similarityPercent(similarity)}',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: checkStatusColor(result.status)),
                 ),
                 //отличия наименования показываются отдельно, в сообщении они дублируются

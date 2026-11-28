@@ -129,6 +129,45 @@ impl ReportStore
             .transpose()
     }
 
+    /// Продолжение прерванного (`failed`) или отмененного отчета: снова в очередь, результаты и счетчики
+    /// остаются. `None` - отчета нет или он не прерван и не отменен
+    pub async fn resume(&self, id: i64) -> Result<Option<CheckReportInfo>>
+    {
+        sqlx::query(concat!("UPDATE check_reports SET status = ?, error = NULL, finished_at = NULL WHERE id = ? AND status IN (?, ?) RETURNING ", report_columns!()))
+            .bind(ReportStatus::Queued.as_str())
+            .bind(id)
+            .bind(ReportStatus::Failed.as_str())
+            .bind(ReportStatus::Cancelled.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .context("Не удалось продолжить отчет проверки")?
+            .as_ref()
+            .map(report_from_row)
+            .transpose()
+    }
+
+    /// Последний прерванный отчет по расписанию за день - продолжается вместо нового
+    pub async fn failed_scheduled(&self, day: NaiveDate) -> Result<Option<i64>>
+    {
+        Ok(sqlx::query_scalar("SELECT id FROM check_reports WHERE trigger = ? AND date_from = ? AND status = ? ORDER BY id DESC LIMIT 1")
+            .bind(ReportTrigger::Schedule.as_str())
+            .bind(day.to_string())
+            .bind(ReportStatus::Failed.as_str())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// ЕО номера уже проверенных документов отчета: при продолжении они пропускаются
+    pub async fn checked_documents(&self, id: i64) -> Result<std::collections::HashSet<String>>
+    {
+        Ok(sqlx::query_scalar("SELECT DISTINCT eo_number FROM check_results WHERE report_id = ?")
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     pub async fn status(&self, id: i64) -> Result<Option<ReportStatus>>
     {
         sqlx::query_scalar::<_, String>("SELECT status FROM check_reports WHERE id = ?")
@@ -216,18 +255,20 @@ impl ReportStore
         report_from_row(&row)
     }
 
-    /// Отчеты, которые не завершились до остановки сервиса
-    pub async fn interrupt_unfinished(&self) -> Result<u64>
+    /// Отчеты, которые не завершились до остановки сервиса, помечаются прерванными (`failed`); их id по порядку
+    /// создания - для продолжения
+    pub async fn interrupt_unfinished(&self) -> Result<Vec<i64>>
     {
-        let result = sqlx::query("UPDATE check_reports SET status = ?, error = ?, finished_at = ? WHERE status IN (?, ?)")
+        let mut ids: Vec<i64> = sqlx::query_scalar("UPDATE check_reports SET status = ?, error = ?, finished_at = ? WHERE status IN (?, ?) RETURNING id")
             .bind(ReportStatus::Failed.as_str())
             .bind("Проверка прервана остановкой сервиса")
             .bind(Local::now().timestamp())
             .bind(ReportStatus::Queued.as_str())
             .bind(ReportStatus::Running.as_str())
-            .execute(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
-        Ok(result.rows_affected())
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// Есть ли за день отчет по расписанию: выполнен, выполняется или отменен оператором (неудачный и прерванный
@@ -309,7 +350,10 @@ impl ReportStore
             return Ok(None);
         };
         let report = report_from_row(&row)?;
-        let results = sqlx::query("SELECT eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details FROM check_results WHERE report_id = ? ORDER BY eo_number, check_kind")
+        // последние проверенные документы сверху (и перепроверенные: их результаты вставлены заново),
+        // проверки одного документа рядом, в постоянном порядке
+        let results = sqlx::query("SELECT eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details FROM check_results \
+            WHERE report_id = ? ORDER BY MAX(rowid) OVER (PARTITION BY eo_number) DESC, check_kind")
             .bind(id)
             .fetch_all(&self.pool)
             .await?
@@ -465,8 +509,9 @@ mod tests
         let (report, results) = store.report(id).await.unwrap().unwrap();
         assert_eq!((report.documents, report.processed, report.problems), (2, 2, 1));
         assert_eq!(report.status, ReportStatus::Done);
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].details, Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
+        // последний проверенный сверху
+        assert_eq!(results.iter().map(|r| r.eo_number.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+        assert_eq!(results[1].details, Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
         assert_eq!(store.reports().await.unwrap().len(), 1);
 
         // повторная проверка: проблемный документ стал валидным
@@ -477,7 +522,8 @@ mod tests
         let report = store.replace_results(id, &card("1"), &[fixed]).await.unwrap();
         assert_eq!((report.processed, report.problems), (2, 0));
         let (_, results) = store.report(id).await.unwrap().unwrap();
-        assert_eq!((results.len(), results[0].status), (2, CheckStatus::Passed));
+        // перепроверенный поднимается наверх
+        assert_eq!((results.len(), results[0].eo_number.as_str(), results[0].status), (2, "1", CheckStatus::Passed));
         let broken = Outcome::new(CheckKind::BlankPages, CheckStatus::Error, Some("нет страницы".to_owned()), None);
         assert_eq!(store.replace_results(id, &card("2"), &[broken]).await.unwrap().problems, 1);
 
@@ -496,7 +542,7 @@ mod tests
         let store = store().await;
         let day = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
         store.create_report(day, day, ReportTrigger::Schedule).await.unwrap();
-        assert_eq!(store.interrupt_unfinished().await.unwrap(), 1);
+        assert_eq!(store.interrupt_unfinished().await.unwrap().len(), 1);
         assert!(!store.has_scheduled(day).await.unwrap(), "прерванный отчет должен проверяться заново");
         // ручная проверка не заменяет проверку по расписанию
         store.create_report(day, day, ReportTrigger::Manual).await.unwrap();
@@ -531,6 +577,31 @@ mod tests
         let store = ReportStore::with_pool(pool).await.unwrap();
         let reports = store.reports().await.unwrap();
         assert_eq!((reports[0].pages, reports[0].pages_processed), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn resume_interrupted_report()
+    {
+        let store = store().await;
+        let day = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+        assert!(store.resume(id).await.unwrap().is_none(), "в очереди продолжать нечего");
+        store.claim(id).await.unwrap();
+        store.set_documents(id, 3, 9).await.unwrap();
+        store.save_results(id, &card("1"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, None, None)]).await.unwrap();
+        assert!(store.resume(id).await.unwrap().is_none(), "выполняемый не продолжается");
+        store.interrupt_unfinished().await.unwrap();
+        assert_eq!(store.failed_scheduled(day).await.unwrap(), Some(id));
+
+        let resumed = store.resume(id).await.unwrap().unwrap();
+        assert_eq!((resumed.status, resumed.error, resumed.finished_at), (ReportStatus::Queued, None, None));
+        assert_eq!((resumed.processed, resumed.problems, resumed.pages_processed), (1, 1, 3), "счетчики продолжаются");
+        assert_eq!(store.checked_documents(id).await.unwrap(), ["1".to_owned()].into());
+        assert!(store.has_scheduled(day).await.unwrap(), "продолженный отчет - отчет за день");
+        assert_eq!(store.failed_scheduled(day).await.unwrap(), None);
+        // отмененный тоже продолжается
+        store.cancel_queued(id).await.unwrap();
+        assert!(store.resume(id).await.unwrap().is_some());
     }
 
     #[tokio::test]

@@ -1,0 +1,25 @@
+# systemd-юнит nvidia_gpu_exporter: метрики видеокарты (температура, загрузка, память, мощность, вентилятор)
+# в формате Prometheus. Ставится на машину с GPU рядом с llama-server, сервис суммаризации опрашивает его
+# раз в 10 сек и показывает в клиенте. Адрес прописывается в config.toml сервиса:
+#   [gpu]
+#   metrics_url = "http://<хост>:9835/metrics"
+# Установка (https://github.com/utkuozdemir/nvidia_gpu_exporter/releases, linux_x86_64.tar.gz):
+#   tar xzf nvidia_gpu_exporter_*_linux_x86_64.tar.gz nvidia_gpu_exporter
+#   sudo install nvidia_gpu_exporter /usr/local/bin/
+#   sudo cp nvidia-gpu-exporter.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now nvidia-gpu-exporter
+# Проверка: curl -s http://localhost:9835/metrics | grep nvidia_smi_temperature_gpu
+# Экспортер читает nvidia-smi, порт 9835 должен быть доступен с машины сервиса суммаризации
+[Unit]
+Description=NVIDIA GPU exporter (Prometheus)
+After=network.target
+
+[Service]
+User=admin
+SupplementaryGroups=video render
+ExecStart=/usr/local/bin/nvidia_gpu_exporter --web.listen-address=:9835
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

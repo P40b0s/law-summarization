@@ -206,6 +206,12 @@ impl ApiClient
         self.post_json(routes::CHECKS_SETTINGS_SAVE, req).await
     }
 
+    /// Продолжение прерванного отчета, ход приходит событиями SSE
+    pub async fn resume_check(&self, req: &shared::ResumeCheckRequest) -> Result<()>
+    {
+        self.post_accepted(routes::CHECKS_RESUME, req).await
+    }
+
     /// Удаление завершенного отчета, ответ без тела; клиенты узнают событием SSE
     pub async fn delete_check_report(&self, req: &shared::DeleteCheckReportRequest) -> Result<()>
     {
@@ -392,6 +398,10 @@ impl ApiClient
             SseMessage::CheckReportDeleted { id } =>
             {
                 CheckReportDeleted { id }.send_signal_to_dart();
+            },
+            SseMessage::GpuStats { gpus, error } =>
+            {
+                crate::signals::GpuStatsUpdated { gpus: gpus.into_iter().map(Into::into).collect(), error }.send_signal_to_dart();
             },
         }
     }

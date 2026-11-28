@@ -202,10 +202,22 @@ class _ReportTile extends StatelessWidget
                     icon: const Icon(Icons.stop_circle_outlined),
                     onPressed: provider.isCancelling(report.id) ? null : () => service.cancel(report.id),
                   )
-                : IconButton(
-                    tooltip: 'Удалить отчет',
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () => _confirmDelete(context),
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      //прерванный или отмененный продолжается с места остановки
+                      if (report.status == ReportStatus.failed || report.status == ReportStatus.cancelled)
+                        IconButton(
+                          tooltip: 'Продолжить проверку: проверенные документы пропускаются',
+                          icon: const Icon(Icons.play_circle_outline),
+                          onPressed: () => service.resume(report.id),
+                        ),
+                      IconButton(
+                        tooltip: 'Удалить отчет',
+                        icon: const Icon(Icons.delete_outline),
+                        onPressed: () => _confirmDelete(context),
+                      ),
+                    ],
                   ),
             ),
             if (report.status == ReportStatus.running)

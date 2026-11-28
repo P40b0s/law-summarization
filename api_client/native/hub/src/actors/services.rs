@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{CancelCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -31,6 +31,7 @@ impl ServicesActor
     owned_tasks.spawn(Self::listen::<CancelCheckRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<RecheckDocumentRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<DeleteCheckReportRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<ResumeCheckRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<CheckerSettingsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<SaveCheckerSettingsRequest>(self_addr.clone()));
     let events_client = Arc::clone(&client);
@@ -292,6 +293,22 @@ impl Notifiable<SaveCheckerSettingsRequest> for ServicesActor
       {
         Ok(settings) => CheckerSettingsResponse { settings: settings.into(), saved: true }.send_signal_to_dart(),
         Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<ResumeCheckRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: ResumeCheckRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      if let Err(e) = client.resume_check(&shared::ResumeCheckRequest { id: msg.id }).await
+      {
+        send_error(e);
       }
     });
   }

@@ -140,6 +140,13 @@ impl From<CheckerSettings> for shared::CheckerSettings
     }
 }
 
+/// Продолжение прерванного или отмененного отчета, ход приходит [`CheckReportUpdated`]
+#[derive(Deserialize, DartSignal)]
+pub struct ResumeCheckRequest
+{
+    pub id: i64,
+}
+
 /// Удаление завершенного отчета, итог приходит [`CheckReportDeleted`]
 #[derive(Deserialize, DartSignal)]
 pub struct DeleteCheckReportRequest

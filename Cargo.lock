@@ -106,6 +106,7 @@ dependencies = [
  "futures",
  "publication-client",
  "publication-core",
+ "reqwest",
  "serde",
  "serde_ignored",
  "serde_json",

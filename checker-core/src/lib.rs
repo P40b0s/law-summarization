@@ -112,6 +112,16 @@ pub enum Cancel
     Finished(ReportStatus),
 }
 
+/// Результат запроса продолжения отчета
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resume
+{
+    Queued,
+    NotFound,
+    /// продолжаются только прерванные (`failed`) и отмененные
+    NotResumable(ReportStatus),
+}
+
 /// Результат запроса удаления отчета
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delete
@@ -145,10 +155,6 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     {
         let store = ReportStore::open(database).await?;
         let interrupted = store.interrupt_unfinished().await?;
-        if interrupted > 0
-        {
-            warn!("Проверки документов: {} незавершенных отчетов помечены как прерванные", interrupted);
-        }
         let (jobs, receiver) = mpsc::channel(JOB_QUEUE);
         let service = Arc::new(Self
         {
@@ -159,6 +165,18 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             rechecking: Mutex::new(HashSet::new()),
         });
         tokio::spawn(Arc::clone(&service).worker(receiver));
+        // прерванные остановкой продолжаются с места остановки до расписания: иначе оно создало бы новые отчеты за те же дни
+        if !interrupted.is_empty()
+        {
+            warn!("Проверки документов: продолжение {} отчетов, прерванных остановкой сервиса: {:?}", interrupted.len(), interrupted);
+        }
+        for id in interrupted
+        {
+            if let Err(e) = service.resume(id).await
+            {
+                error!("Не удалось продолжить отчет проверки {}: {:#}", id, e);
+            }
+        }
         // ротация отчетов не зависит от расписания проверок
         tokio::spawn(Arc::clone(&service).cleanup_daily());
         if service.configuration.load().scheduled
@@ -312,6 +330,28 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         })
     }
 
+    /// Продолжение прерванного или отмененного отчета с места остановки: документы периода берутся с портала
+    /// заново, уже проверенные пропускаются, счетчики продолжаются
+    pub async fn resume(&self, id: i64) -> anyhow::Result<Resume>
+    {
+        let Some(report) = self.store.resume(id).await?
+        else
+        {
+            return Ok(match self.store.status(id).await?
+            {
+                None => Resume::NotFound,
+                Some(status) => Resume::NotResumable(status),
+            });
+        };
+        // отмена хранит id последнего отмененного отчета: без сброса продолженный отчет сразу отменился бы снова.
+        // Отчет сейчас в очереди, а не выполняется - сброс не теряет отмену выполняемого
+        self.cancel.send_if_modified(|cancelled| std::mem::replace(cancelled, if *cancelled == id { 0 } else { *cancelled }) == id);
+        let (from, to) = (report.date_from.as_naive_datetime().date(), report.date_to.as_naive_datetime().date());
+        info!("Отчет проверки {} продолжается: проверено {} из {}", id, report.processed, report.documents);
+        self.send_job(report, from, to).await?;
+        Ok(Resume::Queued)
+    }
+
     pub async fn reports(&self) -> anyhow::Result<Vec<CheckReportInfo>>
     {
         self.store.reports().await
@@ -326,6 +366,15 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     {
         let report = self.store.create_report(from, to, trigger).await?;
         let report_id = report.id;
+        self.send_job(report, from, to).await?;
+        info!("Проверка документов с {} по {} поставлена в очередь, отчет {}", from, to, report_id);
+        Ok(report_id)
+    }
+
+    /// Отчет в статусе `queued` - воркеру
+    async fn send_job(&self, report: CheckReportInfo, from: NaiveDate, to: NaiveDate) -> anyhow::Result<()>
+    {
+        let report_id = report.id;
         self.publish(report);
         if let Err(e) = self.jobs.try_send(Job { report_id, from, to })
         {
@@ -337,8 +386,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             self.publish(self.store.finish(report_id, ReportStatus::Failed, Some(message)).await?);
             anyhow::bail!(message);
         }
-        info!("Проверка документов с {} по {} поставлена в очередь, отчет {}", from, to, report_id);
-        Ok(report_id)
+        Ok(())
     }
 
     async fn worker(self: Arc<Self>, mut jobs: mpsc::Receiver<Job>)
@@ -422,7 +470,13 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         let pages: u64 = documents.iter().map(|d| u64::from(d.pages_count)).sum();
         info!("Отчет проверки {}: {} документов ({} страниц) с {} по {}", job.report_id, documents.len(), pages, job.from, job.to);
         self.publish(self.store.set_documents(job.report_id, documents.len(), pages).await?);
-        for card in &documents
+        // продолжение прерванного отчета: проверенные документы уже в результатах
+        let checked = self.store.checked_documents(job.report_id).await?;
+        if !checked.is_empty()
+        {
+            info!("Отчет проверки {}: {} документов уже проверено, продолжение", job.report_id, checked.len());
+        }
+        for card in documents.iter().filter(|d| !checked.contains(&d.eo_number))
         {
             let outcomes = self.check_document(card, false).await;
             let report = self.store.save_results(job.report_id, card, &outcomes).await
@@ -481,7 +535,14 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                 Ok(true) => (),
                 Ok(false) =>
                 {
-                    if let Err(e) = self.enqueue(day, day, ReportTrigger::Schedule).await
+                    // прерванный (остановкой сервиса, ошибкой портала) продолжается, а не начинается заново
+                    let result = match self.store.failed_scheduled(day).await
+                    {
+                        Ok(Some(id)) => self.resume(id).await.map(|_| ()),
+                        Ok(None) => self.enqueue(day, day, ReportTrigger::Schedule).await.map(|_| ()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result
                     {
                         error!("Не удалось поставить в очередь проверку за {}: {:#}", day, e);
                     }
@@ -630,6 +691,107 @@ mod tests
         assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::Started);
         // страницы "скачиваются" бесконечно - документ еще проверяется
         assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::AlreadyRunning);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// два документа с белыми страницами, считает скачанные страницы
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl DocumentSource for Counting
+    {
+        async fn documents(&self, _: NaiveDate) -> anyhow::Result<Vec<PublicationDocumentCard>>
+        {
+            Ok(vec![store::test_card("1"), store::test_card("2")])
+        }
+        async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
+        {
+            Ok(store::test_card(eo_number))
+        }
+        async fn page_png(&self, _: &str, _: u32) -> anyhow::Result<Bytes>
+        {
+            use zune_png::{PngEncoder, zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions}};
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut png = Vec::new();
+            PngEncoder::new(&[255u8; 100], EncoderOptions::new(10, 10, ColorSpace::Luma, BitDepth::Eight)).encode(&mut png).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            Ok(Bytes::from(png))
+        }
+    }
+    impl PageModel for Counting
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+        {
+            anyhow::bail!("наименование не проверяется")
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            anyhow::bail!("наименование не проверяется")
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_skips_checked_documents()
+    {
+        let path = std::env::temp_dir().join(format!("checker-resume-{}.sq3", std::process::id()));
+        let mut configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+        configuration.title.enabled = false;
+        let source = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        let service = CheckerService::start(configuration, Arc::clone(&source), Arc::clone(&source), path.to_str().unwrap()).await.unwrap();
+        let mut events = service.subscribe();
+        let day = Local::now().date_naive() - Days::new(1);
+        // отчет прервался после первого документа, перед этим его отменяли
+        let id = service.store.create_report(day, day, ReportTrigger::Manual).await.unwrap().id;
+        service.store.claim(id).await.unwrap();
+        service.store.set_documents(id, 2, 6).await.unwrap();
+        service.store.save_results(id, &store::test_card("1"), &[Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Passed, None, None)]).await.unwrap();
+        service.store.finish(id, ReportStatus::Cancelled, None).await.unwrap();
+        service.cancel.send_replace(id);
+
+        assert_eq!(service.resume(id).await.unwrap(), Resume::Queued);
+        let report = wait_for(&mut events, |r| r.id == id && r.status != ReportStatus::Queued && r.status != ReportStatus::Running).await;
+        assert_eq!(report.status, ReportStatus::Done, "старая отмена не должна останавливать продолженный отчет");
+        assert_eq!((report.documents, report.processed, report.pages, report.pages_processed), (2, 2, 6, 6));
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "скачаны страницы только непроверенного документа");
+        assert_eq!(service.resume(id).await.unwrap(), Resume::NotResumable(ReportStatus::Done));
+        assert_eq!(service.resume(id + 100).await.unwrap(), Resume::NotFound);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_unfinished_reports()
+    {
+        let path = std::env::temp_dir().join(format!("checker-restart-{}.sq3", std::process::id()));
+        let day = Local::now().date_naive() - Days::new(1);
+        // до остановки: отчет по расписанию выполнялся, первый документ проверен
+        let id = {
+            let store = ReportStore::open(&path).await.unwrap();
+            let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+            store.claim(id).await.unwrap();
+            store.set_documents(id, 2, 6).await.unwrap();
+            store.save_results(id, &store::test_card("1"), &[Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Passed, None, None)]).await.unwrap();
+            id
+        };
+        let mut configuration = CheckerConfiguration { retro_days: 1, ..CheckerConfiguration::default() };
+        configuration.title.enabled = false;
+        let source = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        let service = CheckerService::start(configuration, Arc::clone(&source), Arc::clone(&source), path.to_str().unwrap()).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(10), async
+        {
+            loop
+            {
+                let (report, _) = service.store.report(id).await.unwrap().unwrap();
+                if report.status == ReportStatus::Done { return report; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("отчет не продолжился");
+        assert_eq!((report.processed, report.pages_processed), (2, 6));
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "проверен только оставшийся документ");
+        // расписание не создало за тот же день новый отчет
+        assert_eq!(service.reports().await.unwrap().len(), 1);
         for suffix in ["", "-wal", "-shm"]
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));

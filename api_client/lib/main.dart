@@ -4,6 +4,7 @@ import 'package:api_client/src/controls/checks/checks_tab.dart';
 import 'package:api_client/src/controls/document_widget.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/controls/left_panel.dart';
+import 'package:api_client/src/controls/gpu_status.dart';
 import 'package:api_client/src/controls/service_status.dart';
 import 'package:api_client/src/controls/toast.dart';
 import 'package:api_client/src/events/documents_events.dart';
@@ -71,7 +72,7 @@ class MyApp extends StatelessWidget
           shape: Border(bottom: BorderSide(color: Theme.of(context).colorScheme.primary)),
           leading: const ServiceStatus(),
           actions: [
-                    
+                    const GpuStatus(),
                     IconButton(
                       icon: Icon(currentMode.isDark ? Icons.wb_sunny : Icons.nightlight_round),
                       onPressed: () 

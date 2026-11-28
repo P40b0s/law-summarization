@@ -61,7 +61,8 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &
     {
         return Outcome::new(CheckKind::Title, CheckStatus::Passed, None, details(differences, None));
     }
-    let mut message = format!("Наименование совпадает с первой страницей на {:.0}%", similarity * 100.0);
+    // вниз до десятых: одна опечатка в длинном наименовании не должна выглядеть как 100%
+    let mut message = format!("Наименование совпадает с первой страницей на {}%", (similarity * 1000.0).floor() / 10.0);
     write_differences(&mut message, &differences);
     if similarity < fail_below || !cfg.model_second_opinion
     {

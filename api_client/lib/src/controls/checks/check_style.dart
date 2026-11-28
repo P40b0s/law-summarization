@@ -92,6 +92,15 @@ Widget checkStatusIcon(CheckStatus status)
 }
 
 ///Фрагмент с отличием в квадратных скобках: `измене[н]ий`, пустые скобки - символов нет (показывается ∅)
+///Похожесть в процентах. Неточное совпадение не округляется до 100%: в длинном наименовании одна
+///опечатка - это 99.7%, при округлении она выглядела бы как полное совпадение
+String similarityPercent(double similarity)
+{
+  if (similarity >= 1) return '100%';
+  final tenths = (similarity * 1000).floor() / 10;
+  return '${tenths.toStringAsFixed(tenths == tenths.roundToDouble() ? 0 : 1)}%';
+}
+
 TextSpan highlightDifference(String text, TextStyle base, TextStyle highlight)
 {
   final spans = <InlineSpan>[];
