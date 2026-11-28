@@ -150,7 +150,8 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  // окно открывается развернутым, размер из main.cpp используется при восстановлении
+  return ShowWindow(window_handle_, SW_SHOWMAXIMIZED);
 }
 
 // static
