@@ -7,18 +7,22 @@
 //! Первая страница распознается моделью с `Priority::Low` (результат попадает в кэш страниц суммаризации).
 //! Сравнение без ИИ: тексты нормализуются (нижний регистр, `ё` -> `е`, латинские двойники -> кириллица, только
 //! буквы и цифры) и наименование ищется нечетко - расстояние Левенштейна до ближайшего фрагмента страницы.
+//!
+//! Сомнительный результат (`warning`) решает модель: ей показывается изображение первой страницы, наименование
+//! из карточки и найденные отличия. Так отличаются ошибки распознавания от настоящих расхождений.
 
 use chrono::NaiveDate;
 use publication_core::PublicationDocumentCard;
-use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference};
+use serde::Deserialize;
+use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference, TitleModelVerdict};
 
 use std::fmt::Write;
 
-use crate::{PageTextSource, checks::Outcome, configuration::TitleConfiguration};
+use crate::{PageModel, checks::Outcome, configuration::TitleConfiguration};
 
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 
-pub async fn run<T: PageTextSource>(texts: &T, card: &PublicationDocumentCard, cfg: &TitleConfiguration) -> Outcome
+pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &TitleConfiguration, fresh: bool) -> Outcome
 {
     // без наименования сравнивать нечего, страница не распознается
     let Some(title) = title(&card.complex_name)
@@ -26,7 +30,7 @@ pub async fn run<T: PageTextSource>(texts: &T, card: &PublicationDocumentCard, c
     {
         return Outcome::new(CheckKind::Title, CheckStatus::Skipped, Some("У документа нет наименования".to_owned()), None);
     };
-    let raw_page = match texts.page_text(card, 1).await
+    let raw_page = match model.page_text(card, 1, fresh).await
     {
         Ok(text) => text,
         Err(e) => return Outcome::new(CheckKind::Title, CheckStatus::Error, Some(format!("Не удалось распознать первую страницу: {:#}", e)), None),
@@ -51,25 +55,100 @@ pub async fn run<T: PageTextSource>(texts: &T, card: &PublicationDocumentCard, c
     {
         Vec::new()
     };
-    let (status, message) = if found.similarity >= pass_from
+    let similarity = found.similarity;
+    let details = |differences, model| Some(CheckDetails::Title { title_similarity: similarity, differences, model });
+    if similarity >= pass_from
     {
-        (CheckStatus::Passed, None)
+        return Outcome::new(CheckKind::Title, CheckStatus::Passed, None, details(differences, None));
     }
+    let mut message = format!("Наименование совпадает с первой страницей на {:.0}%", similarity * 100.0);
+    write_differences(&mut message, &differences);
+    if similarity < fail_below || !cfg.model_second_opinion
+    {
+        let status = if similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
+        return Outcome::new(CheckKind::Title, status, Some(message), details(differences, None));
+    }
+    match model_verdict(model, card, title, &differences).await
+    {
+        Ok(verdict) if verdict.matches =>
+        {
+            message.push_str(". Модель по изображению страницы: совпадает, отличия - ошибки распознавания");
+            Outcome::new(CheckKind::Title, CheckStatus::Passed, Some(message), details(differences, Some(verdict)))
+        }
+        Ok(verdict) =>
+        {
+            let mut message = String::from("Модель по изображению страницы: наименование не совпадает с карточкой");
+            write_differences(&mut message, if verdict.differences.is_empty() { &differences } else { &verdict.differences });
+            Outcome::new(CheckKind::Title, CheckStatus::Failed, Some(message), details(differences, Some(verdict)))
+        }
+        Err(e) =>
+        {
+            let _ = write!(message, ". Мнение модели не получено: {:#}", e);
+            Outcome::new(CheckKind::Title, CheckStatus::Warning, Some(message), details(differences, None))
+        }
+    }
+}
+
+fn write_differences(message: &mut String, differences: &[TitleDifference])
+{
+    for d in differences.iter().take(MESSAGE_DIFFERENCES)
+    {
+        let _ = write!(message, "; в карточке «{}», на странице «{}»", d.card, d.page);
+    }
+    if differences.len() > MESSAGE_DIFFERENCES
+    {
+        let _ = write!(message, "; еще отличий: {}", differences.len() - MESSAGE_DIFFERENCES);
+    }
+}
+
+/// Второе мнение модели: наименование из карточки против изображения первой страницы
+async fn model_verdict<T: PageModel>(model: &T, card: &PublicationDocumentCard, title: &str, differences: &[TitleDifference]) -> anyhow::Result<TitleModelVerdict>
+{
+    let answer = model.ask_page(card, 1, &verdict_prompt(title, differences)).await?;
+    parse_verdict(&answer)
+}
+
+fn verdict_prompt(title: &str, differences: &[TitleDifference]) -> String
+{
+    let mut prompt = format!("На изображении первая страница правового акта. Наименование документа в карточке:\n«{}»\n\n\
+        Автоматическое сравнение с распознанным текстом этой страницы нашло отличия (отличие в квадратных скобках, \
+        пустые скобки - символов нет):\n", title);
+    for d in differences
+    {
+        let _ = writeln!(prompt, "- в карточке «{}», в распознанном тексте «{}»", d.card, d.page);
+    }
+    prompt.push_str("\nРаспознавание могло ошибиться. Найди наименование документа на изображении, прочитай его внимательно \
+        и сравни с наименованием из карточки буква в букву. Регистр, пробелы, переносы строк, кавычки и разрядка не важны.\n\
+        Ответь только JSON без пояснений. Если наименования совпадают: {\"match\": true}\n\
+        Если не совпадают: {\"match\": false, \"differences\": [{\"card\": \"фрагмент из карточки\", \"page\": \"как этот фрагмент написан на странице\"}]}");
+    prompt
+}
+
+/// Ответ модели: JSON, возможно в блоке кода или с текстом вокруг
+fn parse_verdict(answer: &str) -> anyhow::Result<TitleModelVerdict>
+{
+    #[derive(Deserialize)]
+    struct Answer
+    {
+        #[serde(rename = "match")]
+        matches: bool,
+        #[serde(default)]
+        differences: Vec<TitleDifference>,
+    }
+    let json = answer.find('{').zip(answer.rfind('}')).filter(|(start, end)| start < end).map(|(start, end)| &answer[start..=end]);
+    let Some(json) = json
     else
     {
-        let status = if found.similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
-        let mut message = format!("Наименование совпадает с первой страницей на {:.0}%", found.similarity * 100.0);
-        for d in differences.iter().take(MESSAGE_DIFFERENCES)
-        {
-            let _ = write!(message, "; в карточке «{}», на странице «{}»", d.card, d.page);
-        }
-        if differences.len() > MESSAGE_DIFFERENCES
-        {
-            let _ = write!(message, "; еще отличий: {}", differences.len() - MESSAGE_DIFFERENCES);
-        }
-        (status, Some(message))
+        anyhow::bail!("в ответе нет JSON: {}", answer.chars().take(200).collect::<String>());
     };
-    Outcome::new(CheckKind::Title, status, message, Some(CheckDetails::Title { title_similarity: found.similarity, differences }))
+    let answer: Answer = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("некорректный JSON ({}): {}", e, json.chars().take(200).collect::<String>()))?;
+    // "не совпадает", а приведенные отличия одинаковы - ответ противоречивый, это не мнение
+    if !answer.matches && !answer.differences.is_empty()
+        && answer.differences.iter().all(|d| Normalized::new(&d.card).chars == Normalized::new(&d.page).chars)
+    {
+        anyhow::bail!("модель ответила «не совпадает», но приведенные ею фрагменты одинаковы");
+    }
+    Ok(TitleModelVerdict { matches: answer.matches, differences: answer.differences })
 }
 
 /// сколько отличий показывать в сообщении, остальные - только в `details`
@@ -329,22 +408,31 @@ mod tests
     /// первая страница постановления, как ее распознает модель (markdown, разрядка, перенос)
     const DECREE_PAGE: &str = "# ПРАВИТЕЛЬСТВО РОССИЙСКОЙ ФЕДЕРАЦИИ\n\n**П О С Т А Н О В Л Е Н И Е**\n\nот 25 ноября 2026 г. № 1576\n\nМОСКВА\n\n**О внесении изменений в некоторые акты Пра-\nвительства Российской Федерации**\n\nПравительство Российской Федерации постановляет:";
 
-    struct Page(&'static str);
-    impl crate::PageTextSource for Page
+    /// текст страницы и ответ модели по изображению (`None` - модель не отвечает)
+    struct Page(&'static str, Option<&'static str>);
+    impl crate::PageModel for Page
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
         {
             Ok(self.0.to_owned())
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            self.1.map(str::to_owned).ok_or_else(|| anyhow::anyhow!("модель недоступна"))
         }
     }
 
     /// источник, который нельзя вызывать
     struct NoPages;
-    impl crate::PageTextSource for NoPages
+    impl crate::PageModel for NoPages
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
         {
             panic!("страница не должна распознаваться")
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            panic!("модель не должна вызываться")
         }
     }
 
@@ -375,14 +463,14 @@ mod tests
     async fn statuses()
     {
         let cfg = TitleConfiguration::default();
-        let outcome = run(&Page(DECREE_PAGE), &card(DECREE), &cfg).await;
-        assert_eq!((outcome.status, outcome.details), (CheckStatus::Passed, Some(CheckDetails::Title { title_similarity: 1.0, differences: vec![] })));
+        let outcome = run(&Page(DECREE_PAGE, None), &card(DECREE), &cfg, false).await;
+        assert_eq!((outcome.status, outcome.details), (CheckStatus::Passed, Some(CheckDetails::Title { title_similarity: 1.0, differences: vec![], model: None })));
 
         let wrong = "Постановление от 25.11.2026 № 1576\n\"Об утверждении Правил предоставления субсидий из федерального бюджета\"";
-        assert_eq!(run(&Page(DECREE_PAGE), &card(wrong), &cfg).await.status, CheckStatus::Failed);
+        assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &cfg, false).await.status, CheckStatus::Failed);
 
         // без наименования страница не распознается
-        assert_eq!(run(&NoPages, &card(ORDER), &cfg).await.status, CheckStatus::Skipped);
+        assert_eq!(run(&NoPages, &card(ORDER), &cfg, false).await.status, CheckStatus::Skipped);
     }
 
     fn normalize(text: &str) -> Vec<char>
@@ -423,12 +511,54 @@ mod tests
         assert!(found.similarity < 1.0);
     }
 
+    /// страница с ошибкой распознавания: похожесть в диапазоне warning
+    const TYPO_PAGE: &str = "О внесении изменеиий в некоторые акты Правительства Российской Федерации";
+
+    #[tokio::test]
+    async fn model_decides_warning()
+    {
+        let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
+        // модель видит на изображении то же наименование - ошибка распознавания
+        let outcome = run(&Page(TYPO_PAGE, Some("```json\n{\"match\": true}\n```")), &card(DECREE), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
+        let Some(CheckDetails::Title { model: Some(verdict), differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
+        assert!(verdict.matches && !differences.is_empty());
+
+        // реальное расхождение
+        let answer = r#"{"match": false, "differences": [{"card": "некоторые акты", "page": "отдельные акты"}]}"#;
+        let outcome = run(&Page(TYPO_PAGE, Some(answer)), &card(DECREE), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Failed);
+        assert!(outcome.message.as_deref().unwrap().contains("в карточке «некоторые акты», на странице «отдельные акты»"), "{:?}", outcome.message);
+
+        // непонятный, противоречивый ответ (так отвечает слабая 2B) и недоступная модель - остается warning
+        let contradictory = r#"{"match": false, "differences": [{"card": "некоторые акты", "page": "Некоторые [ак]ты"}]}"#;
+        for page in [Page(TYPO_PAGE, Some("наименования совпадают")), Page(TYPO_PAGE, Some(contradictory)), Page(TYPO_PAGE, None)]
+        {
+            let outcome = run(&page, &card(DECREE), &cfg, false).await;
+            assert_eq!(outcome.status, CheckStatus::Warning);
+            assert!(outcome.message.as_deref().unwrap().contains("Мнение модели не получено"), "{:?}", outcome.message);
+        }
+
+        // второе мнение выключено - модель не вызывается
+        let cfg = TitleConfiguration { model_second_opinion: false, ..cfg };
+        assert_eq!(run(&Page(TYPO_PAGE, Some("{\"match\": true}")), &card(DECREE), &cfg, false).await.status, CheckStatus::Warning);
+    }
+
+    #[test]
+    fn prompt_contains_title_and_differences()
+    {
+        let prompt = verdict_prompt("О внесении изменений", &[TitleDifference { card: "измене[н]ий".to_owned(), page: "измене[и]ий".to_owned() }]);
+        assert!(prompt.contains("«О внесении изменений»"));
+        assert!(prompt.contains("в карточке «измене[н]ий», в распознанном тексте «измене[и]ий»"));
+        assert!(prompt.contains(r#"{"match": true}"#));
+    }
+
     #[tokio::test]
     async fn warning_message_contains_differences()
     {
         let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
         let page = "О внесении изменеиий в некоторые акты Правительства Российской Федерации";
-        let outcome = run(&Page(page), &card(DECREE), &cfg).await;
+        let outcome = run(&Page(page, None), &card(DECREE), &cfg, false).await;
         assert_eq!(outcome.status, CheckStatus::Warning);
         assert!(outcome.message.as_deref().unwrap().contains("в карточке «внесении измене[н]ий в некоторые», на странице «внесении измене[и]ий в некоторые»"), "{:?}", outcome.message);
         let Some(CheckDetails::Title { differences, .. }) = outcome.details else { panic!() };
@@ -465,11 +595,15 @@ mod tests
         use std::collections::HashMap;
 
         struct Cached(HashMap<String, String>);
-        impl crate::PageTextSource for Cached
+        impl crate::PageModel for Cached
         {
-            async fn page_text(&self, card: &PublicationDocumentCard, _: u32) -> anyhow::Result<String>
+            async fn page_text(&self, card: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
             {
                 self.0.get(&card.eo_number).cloned().ok_or_else(|| anyhow::anyhow!("первая страница не распознана"))
+            }
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+            {
+                anyhow::bail!("без модели: остается warning")
             }
         }
 
@@ -489,7 +623,7 @@ mod tests
         {
             let mut card = card(&names[(i + shift) % names.len()]);
             card.eo_number = row.get(0);
-            let outcome = run(&texts, &card, &cfg).await;
+            let outcome = run(&texts, &card, &cfg, false).await;
             println!("{} {:?} {:?} {:?}\n  {}", card.eo_number, outcome.status, outcome.message, outcome.details, card.complex_name.lines().next().unwrap_or(""));
         }
     }

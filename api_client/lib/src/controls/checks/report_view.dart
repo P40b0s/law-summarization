@@ -1,0 +1,247 @@
+import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/controls/checks/check_style.dart';
+import 'package:api_client/src/providers/checks_provider.dart';
+import 'package:api_client/src/services.dart';
+import 'package:flutter/material.dart';
+
+///Результаты выбранного отчета по документам
+class ReportView extends StatelessWidget
+{
+  const ReportView({super.key});
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final service = context.appServices.checksService;
+    return ListenableBuilder(
+      listenable: service.provider,
+      builder: (context, _)
+      {
+        final provider = service.provider;
+        final report = provider.selected;
+        if (report == null)
+        {
+          return const Center(child: Text('Выберите отчет или запустите проверку'));
+        }
+        final documents = provider.visibleDocuments;
+        return Card(
+          margin: const EdgeInsets.all(8),
+          elevation: 2,
+          child: Column(
+            children: [
+              _header(context, report, provider),
+              Divider(color: Theme.of(context).colorScheme.primary, thickness: 2, indent: 20, endIndent: 20, height: 4),
+              Expanded(
+                child: !provider.resultsLoaded
+                  ? const Center(child: CircularProgressIndicator())
+                  : documents.isEmpty
+                    ? Center(child: Text(provider.onlyProblems && provider.documentsCount > 0
+                        ? 'Проблем не найдено'
+                        : isActive(report.status) ? 'Документы еще проверяются' : 'Документов нет'))
+                    : ListView.builder(
+                        itemCount: documents.length,
+                        padding: const EdgeInsets.all(3),
+                        itemBuilder: (context, index) => _DocumentCard(doc: documents[index]),
+                      ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _header(BuildContext context, CheckReport report, ChecksProvider provider)
+  {
+    final finished = report.finishedAt;
+    final lines = <String>[
+      '${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}. '
+        'Проверено ${report.processed} из ${report.documents}, документов с проблемами: ${report.problems}',
+      'Запущена ${formatDateTime(report.createdAt)}${finished == null ? '' : ', завершена ${formatDateTime(finished)}'}',
+    ];
+    return Column(
+      children: [
+        ListTile(
+          leading: reportStatusIcon(report),
+          title: Text('Проверка документов за ${reportPeriod(report)}'),
+          subtitle: Text(lines.join('\n')),
+          isThreeLine: true,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Только проблемные'),
+              Switch(value: provider.onlyProblems, onChanged: provider.setOnlyProblems),
+            ],
+          ),
+        ),
+        if (report.error != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Text(report.error!, style: const TextStyle(color: Colors.red)),
+          ),
+        if (report.status == ReportStatus.running)
+          LinearProgressIndicator(value: report.documents == 0 ? null : report.processed / report.documents),
+      ],
+    );
+  }
+}
+
+class _DocumentCard extends StatelessWidget
+{
+  final DocumentChecks doc;
+  const _DocumentCard({required this.doc});
+
+  Widget _recheckButton(BuildContext context)
+  {
+    final service = context.appServices.checksService;
+    final reportId = service.provider.selectedId;
+    if (reportId != null && service.provider.isRechecking(reportId, doc.eoNumber))
+    {
+      return const Padding(
+        padding: EdgeInsets.all(8),
+        child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+      );
+    }
+    return IconButton(
+      tooltip: 'Проверить повторно: документ заново берется с портала, страницы распознаются заново',
+      icon: const Icon(Icons.replay),
+      onPressed: () => service.recheck(doc),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      elevation: 1,
+      color: scheme.surfaceContainerLow,
+      margin: const EdgeInsets.symmetric(vertical: 3),
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(doc.complexName, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500), maxLines: 4, overflow: TextOverflow.ellipsis),
+                      Text('${doc.eoNumber}, страниц: ${doc.pagesCount}', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12)),
+                    ],
+                  ),
+                ),
+                if (doc.hasProblem) _recheckButton(context),
+              ],
+            ),
+            const SizedBox(height: 6),
+            for (final result in doc.results) _ResultRow(doc: doc, result: result),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ResultRow extends StatelessWidget
+{
+  final DocumentChecks doc;
+  final CheckResult result;
+  const _ResultRow({required this.doc, required this.result});
+
+  ///второе мнение модели по изображению страницы
+  Widget _modelVerdict(CheckResult result, TextStyle base)
+  {
+    final matches = result.modelMatches == true;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.smart_toy_outlined, size: 16, color: matches ? Colors.green : Colors.red),
+          const SizedBox(width: 4),
+          Expanded(
+            child: Text(
+              [
+                matches
+                  ? 'Модель по изображению страницы: совпадает, отличия ниже - ошибки распознавания'
+                  : 'Модель по изображению страницы: наименование не совпадает с карточкой',
+                for (final d in result.modelDifferences) 'в карточке «${d.card}», на странице «${d.page}»',
+              ].join('\n'),
+              style: base.copyWith(fontStyle: FontStyle.italic),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final service = context.appServices.checksService;
+    final scheme = Theme.of(context).colorScheme;
+    final base = TextStyle(color: scheme.onSurface, fontSize: 13);
+    final highlight = TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.bold, backgroundColor: Colors.red.withValues(alpha: 0.12));
+    final similarity = result.titleSimilarity;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          checkStatusIcon(result.status),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  similarity == null ? checkLabel(result.check) : '${checkLabel(result.check)}: совпадение ${(similarity * 100).toStringAsFixed(0)}%',
+                  style: TextStyle(fontWeight: FontWeight.w500, color: checkStatusColor(result.status)),
+                ),
+                //отличия наименования показываются отдельно, в сообщении они дублируются
+                if (result.message != null && result.differences.isEmpty && result.modelMatches == null) Text(result.message!, style: base),
+                if (result.modelMatches != null) _modelVerdict(result, base),
+                for (final d in result.differences)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text.rich(TextSpan(style: base, children: [
+                      const TextSpan(text: 'в карточке: '),
+                      highlightDifference(d.card, base, highlight),
+                      const TextSpan(text: '\nна странице: '),
+                      highlightDifference(d.page, base, highlight),
+                    ])),
+                  ),
+                if (isProblem(result.status) && (result.pages.isNotEmpty || result.errorPages.isNotEmpty))
+                  Wrap(
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [
+                      for (final page in result.pages)
+                        ActionChip(
+                          avatar: const Icon(Icons.description_outlined, size: 16),
+                          label: Text('стр. $page'),
+                          onPressed: () => service.openPage(doc, page),
+                        ),
+                      for (final page in result.errorPages)
+                        Tooltip(
+                          message: 'Страницу не удалось скачать или прочитать',
+                          child: ActionChip(
+                            avatar: const Icon(Icons.broken_image_outlined, size: 16, color: Colors.purple),
+                            label: Text('стр. $page'),
+                            onPressed: () => service.openPage(doc, page),
+                          ),
+                        ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

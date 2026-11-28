@@ -69,6 +69,8 @@ str_enum!(
         Running => "running",
         Done => "done",
         Failed => "failed",
+        /// отменен через API, результаты уже проверенных документов сохраняются
+        Cancelled => "cancelled",
     }
 );
 
@@ -102,7 +104,20 @@ pub enum CheckDetails
         title_similarity: f32,
         /// отличающиеся фрагменты (только у похожих наименований, в диапазоне `warning_similarity` и выше)
         differences: Vec<TitleDifference>,
+        /// второе мнение модели по изображению страницы (только для `warning`, если включено)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<TitleModelVerdict>,
     },
+}
+
+/// Модель сравнила наименование из карточки с изображением первой страницы
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TitleModelVerdict
+{
+    /// наименование на странице совпадает с карточкой, отличия - ошибки распознавания
+    pub matches: bool,
+    /// реальные отличия по мнению модели, без квадратных скобок
+    pub differences: Vec<TitleDifference>,
 }
 
 /// Отличие наименования: фрагмент из карточки и со страницы с контекстом, отличие в квадратных скобках
@@ -173,6 +188,37 @@ pub struct CheckReportRequest
 {
     pub id: i64,
 }
+/// Отмена проверки: в очереди отменяется сразу, выполняемая останавливается на текущем документе.
+/// Итоговый статус приходит событием [`SseMessage::CheckReportUpdate`](crate::SseMessage::CheckReportUpdate)
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CancelCheckRequest
+{
+    pub id: i64,
+}
+
+/// Повторная проверка документа из отчета: карточка заново берется с портала, страницы заново скачиваются
+/// и распознаются (без кэша). Результаты документа в отчете заменяются, итог приходит событием
+/// [`SseMessage::DocumentRechecked`](crate::SseMessage::DocumentRechecked)
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RecheckDocumentRequest
+{
+    pub report_id: i64,
+    pub eo_number: String,
+}
+
+/// Итог повторной проверки документа
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DocumentRecheckInfo
+{
+    pub report_id: i64,
+    pub eo_number: String,
+    pub complex_name: String,
+    /// все проверки `passed` / `skipped`
+    pub valid: bool,
+    /// проверку не удалось выполнить (документ не найден на портале и т.п.), результаты в отчете не менялись
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CheckReportResponse
 {

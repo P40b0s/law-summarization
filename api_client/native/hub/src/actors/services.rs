@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{CancelCheckRequest, DocumentRechecked, RecheckDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -25,12 +25,28 @@ impl ServicesActor
     owned_tasks.spawn(Self::listen_to_calendar_request(self_addr.clone()));
     owned_tasks.spawn(Self::listen_to_documents_by_date_request(self_addr.clone()));
     owned_tasks.spawn(Self::listen_to_document_update(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<RunChecksRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<CheckReportsRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<CheckReportRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<CancelCheckRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<RecheckDocumentRequest>(self_addr.clone()));
     let events_client = Arc::clone(&client);
     spawn(async move {events_client.events_handler().await});
     Self 
     { 
       client,
       _owned_tasks: owned_tasks
+    }
+  }
+
+  /// Пересылает сигналы из Dart актору
+  async fn listen<S: DartSignal + Send + 'static>(mut self_addr: Address<Self>)
+  where Self: Notifiable<S>
+  {
+    let receiver = S::get_dart_signal_receiver();
+    while let Some(signal_pack) = receiver.recv().await
+    {
+      let _ = self_addr.notify(signal_pack.message).await;
     }
   }
 
@@ -166,6 +182,105 @@ impl Notifiable<UpdateDocumentRequest> for ServicesActor
           DocumentUpdateFailed { doc_id }.send_signal_to_dart();
           send_error(e);
         }
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<RunChecksRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: RunChecksRequest, _: &Context<Self>)
+  {
+    debug_print!("request run checks {} - {}", msg.from, msg.to);
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      let result = async { client.run_checks(&msg.try_into()?).await }.await;
+      match result
+      {
+        Ok(response) => CheckStarted { report_id: response.report_id }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<CheckReportsRequest> for ServicesActor
+{
+  async fn notify(&mut self, _: CheckReportsRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      match client.check_reports().await
+      {
+        Ok(response) => CheckReportsResponse { reports: response.reports.into_iter().map(Into::into).collect() }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<CheckReportRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: CheckReportRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      match client.check_report(&shared::CheckReportRequest { id: msg.id }).await
+      {
+        Ok(response) => CheckReportResponse
+        {
+          report: response.report.into(),
+          results: response.results.into_iter().map(Into::into).collect(),
+        }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<CancelCheckRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: CancelCheckRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      if let Err(e) = client.cancel_check(&shared::CancelCheckRequest { id: msg.id }).await
+      {
+        send_error(e);
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<RecheckDocumentRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: RecheckDocumentRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      let req = shared::RecheckDocumentRequest { report_id: msg.report_id, eo_number: msg.eo_number };
+      // отказ сервера - тоже итог: экран снимает признак проверки и показывает ошибку
+      if let Err(e) = client.recheck_document(&req).await
+      {
+        error!("{:?}", e);
+        DocumentRechecked
+        {
+          report_id: req.report_id,
+          eo_number: req.eo_number,
+          complex_name: String::new(),
+          valid: false,
+          error: Some(e.to_string()),
+        }.send_signal_to_dart();
       }
     });
   }

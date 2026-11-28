@@ -1,6 +1,7 @@
 import 'package:api_client/src/events/calendar_events.dart';
 import 'package:api_client/src/events/documents_events.dart';
 import 'package:api_client/src/services/calendar_service.dart';
+import 'package:api_client/src/services/checks_service.dart';
 import 'package:api_client/src/services/documents_service.dart';
 import 'package:api_client/src/services/error_service.dart';
 import 'package:api_client/src/services/health_service.dart';
@@ -26,6 +27,7 @@ class AppServices
   late ErrorService errorService;
   late HealthService healthService;
   late TaskProgressService taskProgressService;
+  late ChecksService checksService;
   AppServices._()
   {
     errorService = ErrorService();
@@ -34,6 +36,10 @@ class AppServices
     imageViewerService = ImageViewerService(eventBus: eventBus, errorService: errorService);
     healthService = HealthService();
     taskProgressService = TaskProgressService();
+    checksService = ChecksService(
+      errorService: errorService,
+      viewer: ImageViewerService(eventBus: eventBus, errorService: errorService, followDocuments: false),
+    );
   }
   static void init()
   {
@@ -47,6 +53,8 @@ class AppServices
     await imageViewerService.dispose();
     await errorService.dispose();
     await healthService.dispose();
+    await checksService.viewer.dispose();
+    await checksService.dispose();
     
   }
 }

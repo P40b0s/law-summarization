@@ -1,7 +1,8 @@
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
-use shared::{routes, CalendarRequest, CheckReportRequest, CheckReportsResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessageType, UpdateDocumentRequest};
+use checker_core::{Cancel, CheckerEvent, Recheck};
+use shared::{routes, CalendarRequest, CancelCheckRequest, CheckReportRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, state::AppState};
@@ -17,6 +18,8 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_RUN, post(run_checks))
         .route(routes::CHECKS_REPORTS, get(get_check_reports))
         .route(routes::CHECKS_REPORT, post(get_check_report))
+        .route(routes::CHECKS_CANCEL, post(cancel_check))
+        .route(routes::CHECKS_RECHECK, post(recheck_document))
         .with_state(app_state)
 }
 
@@ -108,28 +111,56 @@ pub async fn get_check_report(
     Ok((StatusCode::OK, Json(report)).into_response())
 }
 
+/// Отмена проверки, итоговый статус приходит событием `CheckReportUpdate`
+pub async fn cancel_check(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<CancelCheckRequest>)
+-> Result<Response<Body>, AppError>
+{
+    match app_state.checker_service.cancel(req.id).await?
+    {
+        Cancel::Cancelled | Cancel::Stopping => Ok(StatusCode::ACCEPTED.into_response()),
+        Cancel::NotFound => Err(AppError::NotFound(format!("отчет проверки {}", req.id))),
+        Cancel::Finished(status) => Err(AppError::BadRequest(format!("отчет проверки {} уже завершен: {}", req.id, status.as_str()))),
+    }
+}
+
+/// Повторная проверка документа из отчета, итог приходит событием `DocumentRechecked`
+pub async fn recheck_document(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<RecheckDocumentRequest>)
+-> Result<Response<Body>, AppError>
+{
+    match app_state.checker_service.recheck(req.report_id, req.eo_number).await?
+    {
+        Recheck::Started => Ok(StatusCode::ACCEPTED.into_response()),
+        Recheck::NotFound => Err(AppError::NotFound(format!("документ в отчете проверки {}", req.report_id))),
+        Recheck::AlreadyRunning => Err(AppError::BadRequest("документ уже проверяется повторно".to_owned())),
+    }
+}
+
 async fn sse_handler(
      State(app_state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> 
 {
     let (snapshot, rx) = app_state.summarization_service.subscribe_events();
-    // сначала текущий прогресс обработки, потом новые события
-    let stream = tokio_stream::iter(snapshot.into_iter().map(Ok))
-        .chain(tokio_stream::wrappers::BroadcastStream::new(rx))
-        .filter_map(|result|
+    let checks = app_state.checker_service.subscribe();
+    // сначала текущий прогресс обработки, потом новые события; отставший подписчик пропускает старые события
+    let summarization = tokio_stream::iter(snapshot)
+        .chain(tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(Result::ok));
+    let checks = tokio_stream::wrappers::BroadcastStream::new(checks)
+        .filter_map(|event| event.ok().map(|event| match event
         {
-            match result 
-            {
-                Ok(sse_message) => 
-                {
-                    Some(Ok(Event::default()
-                                .event(SseMessageType::Info)
-                                .data(serde_json::to_string(&sse_message).unwrap())
-                                .id(chrono::Utc::now().timestamp().to_string())))
-                }
-                Err(_) => None,
-            }
-        });
+            CheckerEvent::Report(report) => SseMessage::CheckReportUpdate { report },
+            CheckerEvent::Rechecked(recheck) => SseMessage::DocumentRechecked { recheck },
+        }));
+    let stream = summarization.merge(checks).map(|sse_message|
+    {
+        Ok(Event::default()
+            .event(SseMessageType::Info)
+            .data(serde_json::to_string(&sse_message).unwrap())
+            .id(chrono::Utc::now().timestamp().to_string()))
+    });
     // комментарий-пинг раз в 15 сек не дает прокси закрыть простаивающее соединение
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

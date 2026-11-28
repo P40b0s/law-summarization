@@ -52,7 +52,7 @@ impl Configuration
     pub fn new() -> anyhow::Result<Self>
     {
         let figment = Figment::new()
-            .merge(Toml::file("config.toml"))
+            .merge(Toml::file_exact("config.toml"))  // file_exact: без поиска в родительских директориях
             .merge(Toml::file("/config/config.toml"))
             .merge(Env::prefixed("APP_").split("__"));
         let configuration: Self = figment.extract()?;

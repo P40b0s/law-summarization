@@ -4,19 +4,21 @@
 //! проверяются прошедшие `retro_days` дней, за которые еще нет отчета (отчет по расписанию - один на день).
 //! Вручную - через API за дату или период.
 //! Если проверке нужна модель, она работает через `AiService` с `Priority::Low` и ждет суммаризацию.
+//! Каждое изменение отчета отправляется подписчикам [`CheckerService::subscribe`], проверку можно отменить
+//! [`CheckerService::cancel`].
 
 mod checks;
 pub mod configuration;
 mod store;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::HashSet, future::Future, sync::{Arc, Mutex}, time::Duration};
 
 use anyhow::Context;
 use bytes::Bytes;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use publication_core::{PortalService, PublicationDocumentCard};
-use shared::{CheckReportInfo, CheckReportResponse, ReportStatus, ReportTrigger};
-use tokio::sync::mpsc;
+use shared::{CheckReportInfo, CheckReportResponse, DocumentRecheckInfo, ReportStatus, ReportTrigger};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
 pub use configuration::CheckerConfiguration;
@@ -25,12 +27,16 @@ use store::{ReportStore, naive_to_date};
 
 /// очередь проверок, ожидающих воркер
 const JOB_QUEUE: usize = 64;
+/// изменения отчетов для подписчиков, отставший подписчик пропускает старые
+const EVENTS: usize = 64;
 
 /// Откуда берутся документы и страницы (порт). Адаптер к порталу - [`PortalService`]
 pub trait DocumentSource: Send + Sync + 'static
 {
     /// документы, опубликованные в этот день
     fn documents(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<Vec<PublicationDocumentCard>>> + Send;
+    /// актуальная карточка документа
+    fn document(&self, eo_number: &str) -> impl Future<Output = anyhow::Result<PublicationDocumentCard>> + Send;
     /// страница документа в PNG, нумерация с 1
     fn page_png(&self, doc_id: &str, page: u32) -> impl Future<Output = anyhow::Result<Bytes>> + Send;
 }
@@ -41,17 +47,24 @@ impl DocumentSource for PortalService
     {
         self.search_documents(&naive_to_date(date)).await
     }
+    async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
+    {
+        self.fetch_document(eo_number).await
+    }
     async fn page_png(&self, doc_id: &str, page: u32) -> anyhow::Result<Bytes>
     {
         self.get_png(doc_id, page).await
     }
 }
 
-/// Распознанный текст страниц (порт). Реализация - суммаризация: кэш страниц или распознавание моделью
-/// с `Priority::Low`, чтобы проверки не мешали суммаризации
-pub trait PageTextSource: Send + Sync + 'static
+/// Модель, которая читает страницы документов (порт). Реализация - суммаризация: кэш страниц или распознавание
+/// моделью с `Priority::Low`, чтобы проверки не мешали суммаризации
+pub trait PageModel: Send + Sync + 'static
 {
-    fn page_text(&self, card: &PublicationDocumentCard, page: u32) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// ответ модели на вопрос `prompt` по изображению страницы (без кэша)
+    fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// `fresh` - распознать заново, без кэша (повторная проверка: документ могли заменить)
+    fn page_text(&self, card: &PublicationDocumentCard, page: u32, fresh: bool) -> impl Future<Output = anyhow::Result<String>> + Send;
 }
 
 /// Проверка в очереди
@@ -62,16 +75,55 @@ struct Job
     to: NaiveDate,
 }
 
-pub struct CheckerService<S: DocumentSource, T: PageTextSource>
+/// Событие для подписчиков
+#[derive(Debug, Clone)]
+pub enum CheckerEvent
+{
+    /// отчет изменился
+    Report(CheckReportInfo),
+    /// документ проверен повторно
+    Rechecked(DocumentRecheckInfo),
+}
+
+/// Результат запроса повторной проверки
+#[derive(Debug, PartialEq, Eq)]
+pub enum Recheck
+{
+    Started,
+    /// документа нет в отчете
+    NotFound,
+    AlreadyRunning,
+}
+
+/// Результат запроса отмены
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cancel
+{
+    /// отчет был в очереди и отменен
+    Cancelled,
+    /// отчет выполняется, остановится на текущем документе
+    Stopping,
+    NotFound,
+    /// отчет уже завершен с этим статусом
+    Finished(ReportStatus),
+}
+
+pub struct CheckerService<S: DocumentSource, T: PageModel>
 {
     source: Arc<S>,
     texts: Arc<T>,
     store: ReportStore,
     configuration: CheckerConfiguration,
     jobs: mpsc::Sender<Job>,
+    events: broadcast::Sender<CheckerEvent>,
+    /// документы (отчет, ЕО номер), которые сейчас проверяются повторно
+    rechecking: Mutex<HashSet<(i64, String)>>,
+    /// id выполняемого отчета, который нужно остановить. watch хранит последнее значение: отмена,
+    /// пришедшая до начала ожидания воркером, не теряется
+    cancel: watch::Sender<i64>,
 }
 
-impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
+impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
 {
     /// Открывает хранилище отчетов, запускает воркер и (если включено) расписание
     pub async fn start(configuration: CheckerConfiguration, source: Arc<S>, texts: Arc<T>, database: &str) -> anyhow::Result<Arc<Self>>
@@ -83,7 +135,13 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
             warn!("Проверки документов: {} незавершенных отчетов помечены как прерванные", interrupted);
         }
         let (jobs, receiver) = mpsc::channel(JOB_QUEUE);
-        let service = Arc::new(Self { source, texts, store, configuration, jobs });
+        let service = Arc::new(Self
+        {
+            source, texts, store, configuration, jobs,
+            events: broadcast::channel(EVENTS).0,
+            cancel: watch::Sender::new(0),
+            rechecking: Mutex::new(HashSet::new()),
+        });
         tokio::spawn(Arc::clone(&service).worker(receiver));
         if service.configuration.scheduled
         {
@@ -118,6 +176,92 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
         self.enqueue(from, to, ReportTrigger::Manual).await
     }
 
+    /// Подписка на изменения отчетов и итоги повторных проверок
+    pub fn subscribe(&self) -> broadcast::Receiver<CheckerEvent>
+    {
+        self.events.subscribe()
+    }
+
+    fn publish(&self, report: CheckReportInfo)
+    {
+        // нет подписчиков - не ошибка
+        let _ = self.events.send(CheckerEvent::Report(report));
+    }
+
+    /// Повторная проверка документа из отчета, выполняется сразу (не в очереди отчетов): карточка заново
+    /// берется с портала, страницы заново скачиваются и распознаются. Результаты документа в отчете заменяются,
+    /// итог - событие [`CheckerEvent::Rechecked`]
+    pub async fn recheck(self: &Arc<Self>, report_id: i64, eo_number: String) -> anyhow::Result<Recheck>
+    {
+        if !self.store.has_document(report_id, &eo_number).await?
+        {
+            return Ok(Recheck::NotFound);
+        }
+        let key = (report_id, eo_number);
+        if !self.rechecking.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone())
+        {
+            return Ok(Recheck::AlreadyRunning);
+        }
+        info!("Повторная проверка документа {} из отчета {}", key.1, report_id);
+        let service = Arc::clone(self);
+        tokio::spawn(async move { service.run_recheck(key).await });
+        Ok(Recheck::Started)
+    }
+
+    async fn run_recheck(&self, key: (i64, String))
+    {
+        let (report_id, eo_number) = &key;
+        let result = async
+        {
+            let card = self.source.document(eo_number).await.context("Не удалось получить документ с портала")?;
+            let outcomes = self.check_document(&card, true).await;
+            let report = self.store.replace_results(*report_id, &card, &outcomes).await?;
+            anyhow::Ok((card, outcomes, report))
+        }.await;
+        let recheck = match result
+        {
+            Ok((card, outcomes, report)) =>
+            {
+                self.publish(report);
+                let valid = !outcomes.iter().any(Outcome::is_problem);
+                info!("Повторная проверка документа {}: {}", eo_number, if valid { "без проблем" } else { "проблемы остались" });
+                DocumentRecheckInfo { report_id: *report_id, eo_number: eo_number.clone(), complex_name: card.complex_name, valid, error: None }
+            }
+            Err(e) =>
+            {
+                warn!("Повторная проверка документа {}: {:#}", eo_number, e);
+                DocumentRecheckInfo { report_id: *report_id, eo_number: eo_number.clone(), complex_name: String::new(), valid: false, error: Some(format!("{:#}", e)) }
+            }
+        };
+        // до события: получив итог, клиент может сразу запустить проверку снова
+        self.rechecking.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let _ = self.events.send(CheckerEvent::Rechecked(recheck));
+    }
+
+    /// Отмена проверки: в очереди - сразу, выполняемая останавливается на текущем документе,
+    /// результаты уже проверенных документов остаются в отчете
+    pub async fn cancel(&self, id: i64) -> anyhow::Result<Cancel>
+    {
+        if let Some(report) = self.store.cancel_queued(id).await?
+        {
+            info!("Отчет проверки {} отменен в очереди", id);
+            self.publish(report);
+            return Ok(Cancel::Cancelled);
+        }
+        Ok(match self.store.status(id).await?
+        {
+            None => Cancel::NotFound,
+            // Queued - воркер взял отчет между отменой в очереди и чтением статуса
+            Some(ReportStatus::Running | ReportStatus::Queued) =>
+            {
+                info!("Отчет проверки {} останавливается", id);
+                self.cancel.send_replace(id);
+                Cancel::Stopping
+            }
+            Some(status) => Cancel::Finished(status),
+        })
+    }
+
     pub async fn reports(&self) -> anyhow::Result<Vec<CheckReportInfo>>
     {
         self.store.reports().await
@@ -130,7 +274,9 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
 
     async fn enqueue(&self, from: NaiveDate, to: NaiveDate, trigger: ReportTrigger) -> anyhow::Result<i64>
     {
-        let report_id = self.store.create_report(from, to, trigger).await?;
+        let report = self.store.create_report(from, to, trigger).await?;
+        let report_id = report.id;
+        self.publish(report);
         if let Err(e) = self.jobs.try_send(Job { report_id, from, to })
         {
             let message = match e
@@ -138,7 +284,7 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
                 mpsc::error::TrySendError::Full(_) => "Очередь проверок заполнена, повторите позже",
                 mpsc::error::TrySendError::Closed(_) => "Воркер проверок остановлен",
             };
-            self.store.finish(report_id, ReportStatus::Failed, Some(message)).await?;
+            self.publish(self.store.finish(report_id, ReportStatus::Failed, Some(message)).await?);
             anyhow::bail!(message);
         }
         info!("Проверка документов с {} по {} поставлена в очередь, отчет {}", from, to, report_id);
@@ -150,18 +296,48 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
         while let Some(job) = jobs.recv().await
         {
             let report_id = job.report_id;
-            let (status, error) = match self.run_job(job).await
+            match self.store.claim(report_id).await
             {
-                Ok(warning) => (ReportStatus::Done, warning),
+                Ok(Some(report)) => self.publish(report),
+                // отменен в очереди
+                Ok(None) => continue,
                 Err(e) =>
                 {
-                    error!("Отчет проверки {} завершился ошибкой: {:#}", report_id, e);
-                    (ReportStatus::Failed, Some(format!("{:#}", e)))
+                    error!("{:#}", e);
+                    continue;
+                }
+            }
+            let mut cancel = self.cancel.subscribe();
+            let cancelled = async move
+            {
+                // отправитель живет в сервисе, ошибки не бывает; на всякий случай без отмены
+                if cancel.wait_for(|id| *id == report_id).await.is_err()
+                {
+                    std::future::pending::<()>().await;
                 }
             };
-            if let Err(e) = self.store.finish(report_id, status, error.as_deref()).await
+            // при отмене прерывается текущий документ: скачивание страниц и запрос к модели
+            let (status, error) = tokio::select!
             {
-                error!("{:#}", e);
+                result = self.run_job(job) => match result
+                {
+                    Ok(warning) => (ReportStatus::Done, warning),
+                    Err(e) =>
+                    {
+                        error!("Отчет проверки {} завершился ошибкой: {:#}", report_id, e);
+                        (ReportStatus::Failed, Some(format!("{:#}", e)))
+                    }
+                },
+                _ = cancelled =>
+                {
+                    info!("Отчет проверки {} отменен", report_id);
+                    (ReportStatus::Cancelled, None)
+                }
+            };
+            match self.store.finish(report_id, status, error.as_deref()).await
+            {
+                Ok(report) => self.publish(report),
+                Err(e) => error!("{:#}", e),
             }
         }
     }
@@ -194,18 +370,20 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
             anyhow::bail!("Не удалось получить документы за {}", failed_days.join(", "));
         }
         info!("Отчет проверки {}: {} документов с {} по {}", job.report_id, documents.len(), job.from, job.to);
-        self.store.set_running(job.report_id, documents.len()).await?;
+        self.publish(self.store.set_documents(job.report_id, documents.len()).await?);
         for card in &documents
         {
-            let outcomes = self.check_document(card).await;
-            self.store.save_results(job.report_id, card, &outcomes).await
+            let outcomes = self.check_document(card, false).await;
+            let report = self.store.save_results(job.report_id, card, &outcomes).await
                 .with_context(|| format!("Документ {}", card.eo_number))?;
+            self.publish(report);
         }
         Ok((!failed_days.is_empty()).then(|| format!("Не удалось получить документы за {}", failed_days.join(", "))))
     }
 
-    /// Все проверки документа, документы любого размера проверяются целиком
-    async fn check_document(&self, card: &PublicationDocumentCard) -> Vec<Outcome>
+    /// Все проверки документа, документы любого размера проверяются целиком.
+    /// `fresh` - текст страниц распознается заново, без кэша
+    async fn check_document(&self, card: &PublicationDocumentCard, fresh: bool) -> Vec<Outcome>
     {
         let cfg = &self.configuration;
         // пустые страницы - сеть и CPU, наименование - модель: выполняются одновременно
@@ -214,7 +392,7 @@ impl<S: DocumentSource, T: PageTextSource> CheckerService<S, T>
         {
             return vec![blank.await];
         }
-        let (blank, title) = tokio::join!(blank, checks::title::run(&*self.texts, card, &cfg.title));
+        let (blank, title) = tokio::join!(blank, checks::title::run(&*self.texts, card, &cfg.title, fresh));
         vec![blank, title]
     }
 
@@ -283,6 +461,183 @@ mod tests
     fn dt(s: &str) -> NaiveDateTime
     {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    /// документы находятся, а страницы не скачиваются никогда - проверка документа "висит"
+    struct Stuck;
+    impl DocumentSource for Stuck
+    {
+        async fn documents(&self, _: NaiveDate) -> anyhow::Result<Vec<PublicationDocumentCard>>
+        {
+            Ok(vec![store::test_card("1"), store::test_card("2")])
+        }
+        async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
+        {
+            Ok(store::test_card(eo_number))
+        }
+        async fn page_png(&self, _: &str, _: u32) -> anyhow::Result<Bytes>
+        {
+            std::future::pending().await
+        }
+    }
+    impl PageModel for Stuck
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+        {
+            std::future::pending().await
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            std::future::pending().await
+        }
+    }
+
+    async fn wait_for(events: &mut broadcast::Receiver<CheckerEvent>, what: impl Fn(&CheckReportInfo) -> bool) -> CheckReportInfo
+    {
+        tokio::time::timeout(Duration::from_secs(10), async
+        {
+            loop
+            {
+                if let CheckerEvent::Report(report) = events.recv().await.unwrap()
+                    && what(&report)
+                {
+                    return report;
+                }
+            }
+        }).await.expect("событие отчета не пришло")
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_and_running()
+    {
+        let path = std::env::temp_dir().join(format!("checker-cancel-{}.sq3", std::process::id()));
+        let configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+        let source = Arc::new(Stuck);
+        let service = CheckerService::start(configuration, Arc::clone(&source), source, path.to_str().unwrap()).await.unwrap();
+        let mut events = service.subscribe();
+        let day = Local::now().date_naive() - Days::new(1);
+
+        let running = service.run_manual(day, day).await.unwrap();
+        let queued = service.run_manual(day, day).await.unwrap();
+        wait_for(&mut events, |r| r.id == running && r.documents == 2).await;
+
+        assert_eq!(service.cancel(queued).await.unwrap(), Cancel::Cancelled);
+        let report = wait_for(&mut events, |r| r.id == queued && r.status != ReportStatus::Queued).await;
+        assert_eq!(report.status, ReportStatus::Cancelled);
+
+        assert_eq!(service.cancel(running).await.unwrap(), Cancel::Stopping);
+        let report = wait_for(&mut events, |r| r.id == running && r.status != ReportStatus::Running).await;
+        assert_eq!((report.status, report.processed), (ReportStatus::Cancelled, 0));
+        assert_eq!(service.cancel(running).await.unwrap(), Cancel::Finished(ReportStatus::Cancelled));
+        assert_eq!(service.cancel(running + 100).await.unwrap(), Cancel::NotFound);
+
+        // воркер свободен, отмененный в очереди отчет пропущен - следующая проверка запускается
+        let next = service.run_manual(day, day).await.unwrap();
+        wait_for(&mut events, |r| r.id == next && r.status == ReportStatus::Running).await;
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_document_once_at_a_time()
+    {
+        let path = std::env::temp_dir().join(format!("checker-recheck-{}.sq3", std::process::id()));
+        let configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+        let source = Arc::new(Stuck);
+        let service = CheckerService::start(configuration, Arc::clone(&source), source, path.to_str().unwrap()).await.unwrap();
+        let day = Local::now().date_naive() - Days::new(1);
+        let report = service.store.create_report(day, day, ReportTrigger::Manual).await.unwrap();
+        let outcome = Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Error, None, None);
+        service.store.save_results(report.id, &store::test_card("1"), &[outcome]).await.unwrap();
+
+        assert_eq!(service.recheck(report.id, "2".to_owned()).await.unwrap(), Recheck::NotFound);
+        assert_eq!(service.recheck(report.id + 1, "1".to_owned()).await.unwrap(), Recheck::NotFound);
+        assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::Started);
+        // страницы "скачиваются" бесконечно - документ еще проверяется
+        assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::AlreadyRunning);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// документ исправили: страницы с текстом
+    struct Fixed;
+    impl DocumentSource for Fixed
+    {
+        async fn documents(&self, _: NaiveDate) -> anyhow::Result<Vec<PublicationDocumentCard>>
+        {
+            Ok(vec![store::test_card("1")])
+        }
+        async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
+        {
+            Ok(store::test_card(eo_number))
+        }
+        async fn page_png(&self, _: &str, _: u32) -> anyhow::Result<Bytes>
+        {
+            use zune_png::{PngEncoder, zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions}};
+            const W: usize = 300;
+            const H: usize = 400;
+            // белая страница, "текст" - темный блок на большую часть листа
+            let mut pixels = vec![250u8; W * H];
+            for y in 60..340
+            {
+                pixels[y * W + 40..y * W + 260].fill(20);
+            }
+            let mut png = Vec::new();
+            PngEncoder::new(&pixels, EncoderOptions::new(W, H, ColorSpace::Luma, BitDepth::Eight)).encode(&mut png).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            Ok(Bytes::from(png))
+        }
+    }
+    impl PageModel for Fixed
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, fresh: bool) -> anyhow::Result<String>
+        {
+            assert!(fresh, "повторная проверка распознает страницы заново");
+            Ok(String::new())
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            anyhow::bail!("не нужна: наименования нет")
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_fixed_document_becomes_valid()
+    {
+        let path = std::env::temp_dir().join(format!("checker-recheck-fixed-{}.sq3", std::process::id()));
+        let configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+        let source = Arc::new(Fixed);
+        let service = CheckerService::start(configuration, Arc::clone(&source), source, path.to_str().unwrap()).await.unwrap();
+        let mut events = service.subscribe();
+        let day = Local::now().date_naive() - Days::new(1);
+        let report = service.store.create_report(day, day, ReportTrigger::Manual).await.unwrap();
+        let blank = Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Failed, Some("Пустые страницы: 2".to_owned()), None);
+        assert_eq!(service.store.save_results(report.id, &store::test_card("1"), &[blank]).await.unwrap().problems, 1);
+
+        assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::Started);
+        let recheck = tokio::time::timeout(Duration::from_secs(10), async
+        {
+            loop
+            {
+                if let CheckerEvent::Rechecked(recheck) = events.recv().await.unwrap()
+                {
+                    return recheck;
+                }
+            }
+        }).await.expect("итог повторной проверки не пришел");
+        assert!(recheck.valid && recheck.error.is_none(), "{recheck:?}");
+        let response = service.report(report.id).await.unwrap().unwrap();
+        assert_eq!(response.report.problems, 0);
+        assert!(response.results.iter().all(|r| r.status != shared::CheckStatus::Failed), "{:?}", response.results);
+        // повторная проверка завершена - можно запускать снова
+        assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::Started);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
     }
 
     #[test]

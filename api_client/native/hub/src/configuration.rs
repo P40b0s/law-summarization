@@ -25,7 +25,8 @@ impl Configuration
     pub fn new() -> anyhow::Result<(Self, Vec<String>)>
     {
         let figment = Figment::new()
-            .merge(Toml::file("config.toml"))
+            // file_exact: Toml::file ищет и в родительских директориях - подхватывал config.toml сервера из корня репозитория
+            .merge(Toml::file_exact("config.toml"))
             .merge(Env::prefixed("APP_"));
         let configuration: Self = figment.extract()?;
         let mut warnings = Vec::new();

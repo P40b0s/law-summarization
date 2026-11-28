@@ -3,6 +3,9 @@ use rinf::{DartSignal, RustSignal, RustSignalBinary, SignalPiece};
 use serde::{Deserialize, Serialize};
 use utilites::Date;
 
+mod checks;
+pub use checks::*;
+
 
 #[derive(Deserialize, Serialize, Clone, DartSignal)]
 pub struct PageRequest 
@@ -49,7 +52,7 @@ impl TryFrom<CalendarRequest> for shared::CalendarRequest
 }
 
 /// Разбор даты пришедшей из Dart, некорректная дата - ошибка, а не подстановка текущей даты
-fn parse_date(value: &str) -> anyhow::Result<Date>
+pub(crate) fn parse_date(value: &str) -> anyhow::Result<Date>
 {
     Date::parse(value).ok_or_else(|| anyhow::anyhow!("Некорректный формат даты: `{}`", value))
 }

@@ -1,11 +1,14 @@
 
 import 'package:api_client/src/services.dart';
+import 'package:api_client/src/services/image_viewer_service.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 class ImageViewer extends StatefulWidget 
 {
-  const ImageViewer({super.key, });
+  ///просмотрщик страниц, по умолчанию - вкладки суммаризации
+  final ImageViewerService? service;
+  const ImageViewer({super.key, this.service});
   @override
   State<ImageViewer> createState() => _ImageViewerState();
 }
@@ -13,6 +16,7 @@ class ImageViewer extends StatefulWidget
 
 class _ImageViewerState extends State<ImageViewer> 
 {
+  ImageViewerService get _service => widget.service ?? context.appServices.imageViewerService;
   @override
   void initState() 
   {
@@ -28,7 +32,7 @@ class _ImageViewerState extends State<ImageViewer>
 
   Widget _image()
   {
-    if (context.appServices.imageViewerService.provider.isPageLoading || context.appServices.imageViewerService.provider.currentImage == null) 
+    if (_service.provider.isPageLoading || _service.provider.currentImage == null) 
     {
       return const Center(child: CircularProgressIndicator());
     }
@@ -56,17 +60,17 @@ class _ImageViewerState extends State<ImageViewer>
             {
               if (pointerSignal.scrollDelta.dy < 0) 
               {
-                context.appServices.imageViewerService.previousPage();
+                _service.previousPage();
               } 
               else if (pointerSignal.scrollDelta.dy > 0) 
               {
-                context.appServices.imageViewerService.nextPage();
+                _service.nextPage();
               }
             }
           },
           child: Image.memory(
-                key: context.appServices.imageViewerService.provider.imageKey,
-                context.appServices.imageViewerService.provider.currentImage!,
+                key: _service.provider.imageKey,
+                _service.provider.currentImage!,
                 fit: BoxFit.contain,
                 errorBuilder: (context, error, stackTrace) 
                 {
@@ -105,22 +109,22 @@ class _ImageViewerState extends State<ImageViewer>
         content: TextField(
           keyboardType: TextInputType.number,
           decoration: InputDecoration(
-            labelText: 'Номер страницы (1-${context.appServices.imageViewerService.provider.maxPage})',
+            labelText: 'Номер страницы (1-${_service.provider.maxPage})',
             border: OutlineInputBorder(),
           ),
           
           onSubmitted: (value) 
           {
             final int? page = int.tryParse(value);
-            if (page != null && page >= 1 && page <= context.appServices.imageViewerService.provider.maxPage) 
+            if (page != null && page >= 1 && page <= _service.provider.maxPage) 
             {
-              context.appServices.imageViewerService.requestPage(page);
+              _service.requestPage(page);
               Navigator.pop(context);
             } 
             else 
             {
               ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Введите число от 1 до ${context.appServices.imageViewerService.provider.maxPage}')),
+                SnackBar(content: Text('Введите число от 1 до ${_service.provider.maxPage}')),
               );
             }
           },
@@ -139,10 +143,10 @@ class _ImageViewerState extends State<ImageViewer>
   Widget build(BuildContext context) 
   {
     return ListenableBuilder(
-      listenable: context.appServices.imageViewerService.provider,
+      listenable: _service.provider,
       builder: (_, _)
       {
-        if (context.appServices.imageViewerService.provider.currentImage != null)
+        if (_service.provider.currentImage != null)
         {
           return Column(
             textDirection: TextDirection.ltr,
@@ -167,7 +171,7 @@ class _ImageViewerState extends State<ImageViewer>
                       padding: EdgeInsets.all(5.0),
                       child: ElevatedButton.icon(
                         icon: const Icon(Icons.navigate_before),
-                        onPressed: context.appServices.imageViewerService.previousPage,
+                        onPressed: _service.previousPage,
                         label: const Text('Предыдущая'),
                         style: ElevatedButton.styleFrom(
                           textStyle: TextStyle(fontFamily: 'Roboto'),
@@ -191,7 +195,7 @@ class _ImageViewerState extends State<ImageViewer>
                             borderRadius: BorderRadius.circular(4),
                           ),
                           child: Text(
-                            'Страница ${context.appServices.imageViewerService.provider.currentPage} из ${context.appServices.imageViewerService.provider.maxPage}',
+                            'Страница ${_service.provider.currentPage} из ${_service.provider.maxPage}',
                             style: TextStyle(fontSize: 16),
                           ),
                         ),
@@ -203,7 +207,7 @@ class _ImageViewerState extends State<ImageViewer>
                       padding: EdgeInsets.all(5.0),
                       child: ElevatedButton.icon(
                         icon: const Icon(Icons.navigate_next),
-                        onPressed: context.appServices.imageViewerService.nextPage,
+                        onPressed: _service.nextPage,
                         label: const Text('Следующая'),
                         style: ElevatedButton.styleFrom(
                           textStyle: TextStyle(fontFamily: 'Roboto'),

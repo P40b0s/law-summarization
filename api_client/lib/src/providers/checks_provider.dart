@@ -1,0 +1,117 @@
+import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:flutter/material.dart';
+
+///Проверка требует внимания оператора
+bool isProblem(CheckStatus status) =>
+  status == CheckStatus.warning || status == CheckStatus.failed || status == CheckStatus.error;
+
+///Отчет еще выполняется или ждет очереди
+bool isActive(ReportStatus status) => status == ReportStatus.queued || status == ReportStatus.running;
+
+///Результаты всех проверок одного документа
+class DocumentChecks
+{
+  final String eoNumber;
+  final String docId;
+  final String complexName;
+  final int pagesCount;
+  final List<CheckResult> results;
+  final bool hasProblem;
+  DocumentChecks(CheckResult first)
+    : eoNumber = first.eoNumber,
+      docId = first.docId,
+      complexName = first.complexName,
+      pagesCount = first.pagesCount,
+      results = [first],
+      hasProblem = isProblem(first.status);
+  DocumentChecks._(this.eoNumber, this.docId, this.complexName, this.pagesCount, this.results, this.hasProblem);
+  DocumentChecks add(CheckResult result) =>
+    DocumentChecks._(eoNumber, docId, complexName, pagesCount, results..add(result), hasProblem || isProblem(result.status));
+}
+
+class ChecksProvider extends ChangeNotifier
+{
+  List<CheckReport> _reports = [];
+  ///новые сверху
+  List<CheckReport> get reports => _reports;
+  int? _selectedId;
+  int? get selectedId => _selectedId;
+  CheckReport? get selected
+  {
+    for (final r in _reports)
+    {
+      if (r.id == _selectedId) return r;
+    }
+    return null;
+  }
+  ///результаты выбранного отчета по документам
+  List<DocumentChecks> _documents = [];
+  int? _documentsReportId;
+  bool get resultsLoaded => _documentsReportId != null && _documentsReportId == _selectedId;
+  bool _onlyProblems = true;
+  bool get onlyProblems => _onlyProblems;
+  List<DocumentChecks> get visibleDocuments => _onlyProblems ? _documents.where((d) => d.hasProblem).toList() : _documents;
+  int get documentsCount => _documents.length;
+  final Set<String> _rechecking = {};
+  ///документ отчета проверяется повторно
+  bool isRechecking(int reportId, String eoNumber) => _rechecking.contains('$reportId/$eoNumber');
+  void setRechecking(int reportId, String eoNumber, bool value)
+  {
+    final key = '$reportId/$eoNumber';
+    final changed = value ? _rechecking.add(key) : _rechecking.remove(key);
+    if (changed) notifyListeners();
+  }
+  final Set<int> _cancelling = {};
+  ///отмена отправлена, ждем итоговый статус
+  bool isCancelling(int id) => _cancelling.contains(id);
+
+  void setReports(List<CheckReport> reports)
+  {
+    _reports = reports;
+    _cancelling.removeWhere((id) => !reports.any((r) => r.id == id && isActive(r.status)));
+    notifyListeners();
+  }
+
+  ///Новый или измененный отчет, возвращает предыдущее состояние
+  CheckReport? upsert(CheckReport report)
+  {
+    final i = _reports.indexWhere((r) => r.id == report.id);
+    final previous = i == -1 ? null : _reports[i];
+    _reports = i == -1 ? [report, ..._reports] : ([..._reports]..[i] = report);
+    if (!isActive(report.status)) _cancelling.remove(report.id);
+    notifyListeners();
+    return previous;
+  }
+
+  void select(int id)
+  {
+    if (_selectedId == id) return;
+    _selectedId = id;
+    notifyListeners();
+  }
+
+  void setResults(CheckReport report, List<CheckResult> results)
+  {
+    if (report.id != _selectedId) return;
+    final byDocument = <String, DocumentChecks>{};
+    for (final result in results)
+    {
+      final doc = byDocument[result.eoNumber];
+      byDocument[result.eoNumber] = doc == null ? DocumentChecks(result) : doc.add(result);
+    }
+    _documents = byDocument.values.toList();
+    _documentsReportId = report.id;
+    upsert(report);
+  }
+
+  void setOnlyProblems(bool value)
+  {
+    _onlyProblems = value;
+    notifyListeners();
+  }
+
+  void setCancelling(int id)
+  {
+    if (_cancelling.add(id)) notifyListeners();
+  }
+}

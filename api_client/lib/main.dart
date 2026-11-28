@@ -1,5 +1,6 @@
 import 'dart:io' as io;
 
+import 'package:api_client/src/controls/checks/checks_tab.dart';
 import 'package:api_client/src/controls/document_widget.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/controls/left_panel.dart';
@@ -62,7 +63,9 @@ class MyApp extends StatelessWidget
         GlobalCupertinoLocalizations.delegate,
       ],
       builder: (context, child) => ToastOverlay(child: child!),
-      home: Scaffold(
+      home: DefaultTabController(
+        length: 2,
+        child: Scaffold(
         appBar: AppBar(
           title: const Text('Проверка документов сервиса суммаризации'), 
           shape: Border(bottom: BorderSide(color: Theme.of(context).colorScheme.primary)),
@@ -90,9 +93,20 @@ class MyApp extends StatelessWidget
                         onPressed: () => RecentErrorsPanel.show(context),
                       ),
               ),
-        ],),
+        ],
+          bottom: const TabBar(
+            tabs: [
+              Tab(icon: Icon(Icons.summarize), text: 'Суммаризация'),
+              Tab(icon: Icon(Icons.fact_check), text: 'Проверки'),
+            ],
+          ),
+        ),
         
-        body: Padding(padding: EdgeInsets.all(30),
+        body: TabBarView(
+          //вкладки переключаются только по заголовкам: колесо и перетаскивание используются внутри вкладок
+          physics: const NeverScrollableScrollPhysics(),
+          children: [
+          Padding(padding: EdgeInsets.all(30),
           child: Row(
             textDirection: TextDirection.ltr,
             children: [
@@ -115,7 +129,10 @@ class MyApp extends StatelessWidget
             
             ]
           ),
-        ) 
+        ),
+          const ChecksTab(),
+        ]),
+        )
         )
       );
       }

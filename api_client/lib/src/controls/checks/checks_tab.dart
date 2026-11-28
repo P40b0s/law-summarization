@@ -1,0 +1,152 @@
+import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/controls/checks/check_style.dart';
+import 'package:api_client/src/controls/checks/report_view.dart';
+import 'package:api_client/src/controls/image_viewer.dart';
+import 'package:api_client/src/providers/checks_provider.dart';
+import 'package:api_client/src/services.dart';
+import 'package:flutter/material.dart';
+
+///Вкладка «Проверки»: отчеты, результаты выбранного отчета, страница документа
+class ChecksTab extends StatelessWidget
+{
+  const ChecksTab({super.key});
+  @override
+  Widget build(BuildContext context)
+  {
+    return Padding(
+      padding: const EdgeInsets.all(30),
+      child: Row(
+        children: [
+          const SizedBox(width: 420, child: ReportsPanel()),
+          const Expanded(child: ReportView()),
+          SizedBox(width: 600, child: ImageViewer(service: context.appServices.checksService.viewer)),
+        ],
+      ),
+    );
+  }
+}
+
+class ReportsPanel extends StatelessWidget
+{
+  const ReportsPanel({super.key});
+
+  Future<void> _run(BuildContext context) async
+  {
+    final today = DateUtils.dateOnly(DateTime.now());
+    final yesterday = today.subtract(const Duration(days: 1));
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: today.subtract(const Duration(days: 365)),
+      lastDate: today,
+      initialDateRange: DateTimeRange(start: yesterday, end: yesterday),
+      helpText: 'Документы, опубликованные за период',
+      saveText: 'Проверить',
+    );
+    if (range != null && context.mounted)
+    {
+      context.appServices.checksService.run(range.start, range.end);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final service = context.appServices.checksService;
+    return Card(
+      margin: const EdgeInsets.all(8),
+      elevation: 2,
+      child: Column(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.fact_check),
+            title: const Text('Отчеты проверок'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: 'Обновить',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: service.refreshReports,
+                ),
+                FilledButton.icon(
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text('Проверить'),
+                  onPressed: () => _run(context),
+                ),
+              ],
+            ),
+          ),
+          Divider(color: Theme.of(context).colorScheme.primary, thickness: 2, indent: 20, endIndent: 20, height: 4),
+          Expanded(
+            child: ListenableBuilder(
+              listenable: service.provider,
+              builder: (context, _)
+              {
+                final provider = service.provider;
+                if (provider.reports.isEmpty)
+                {
+                  return const Center(child: Text('Отчетов пока нет'));
+                }
+                return ListView.builder(
+                  itemCount: provider.reports.length,
+                  padding: const EdgeInsets.all(3),
+                  itemBuilder: (context, index) => _ReportTile(report: provider.reports[index]),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ReportTile extends StatelessWidget
+{
+  final CheckReport report;
+  const _ReportTile({required this.report});
+
+  @override
+  Widget build(BuildContext context)
+  {
+    final service = context.appServices.checksService;
+    final provider = service.provider;
+    final scheme = Theme.of(context).colorScheme;
+    final selected = provider.selectedId == report.id;
+    final active = isActive(report.status);
+    return Material(
+      elevation: 2,
+      color: selected ? scheme.secondaryContainer : scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(4),
+        side: BorderSide(color: scheme.tertiaryFixed, width: 1),
+      ),
+      child: InkWell(
+        onTap: () => service.selectReport(report.id),
+        child: Column(
+          children: [
+            ListTile(
+              key: ValueKey(report.id),
+              leading: reportStatusIcon(report),
+              title: Text(reportPeriod(report)),
+              subtitle: Text(
+                '${reportStatusLabel(report.status)}, ${triggerLabel(report.trigger)}\n'
+                'Проверено ${report.processed} из ${report.documents}, проблем: ${report.problems}',
+              ),
+              isThreeLine: true,
+              trailing: active
+                ? IconButton(
+                    tooltip: 'Отменить проверку',
+                    icon: const Icon(Icons.stop_circle_outlined),
+                    onPressed: provider.isCancelling(report.id) ? null : () => service.cancel(report.id),
+                  )
+                : null,
+            ),
+            if (report.status == ReportStatus.running)
+              LinearProgressIndicator(value: report.documents == 0 ? null : report.processed / report.documents),
+          ],
+        ),
+      ),
+    );
+  }
+}

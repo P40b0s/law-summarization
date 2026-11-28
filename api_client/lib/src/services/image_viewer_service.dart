@@ -12,26 +12,42 @@ class ImageViewerService
   final EventBus _eventBus;
   final ImageProvider provider = ImageProvider();
   late final StreamSubscription _sub;
-  late final StreamSubscription _documentSelectedEventSub;
-  late final StreamSubscription _dateSelectedEventSub;
-  ImageViewerService({required this._eventBus, required this._errorService}) 
+  StreamSubscription? _documentSelectedEventSub;
+  StreamSubscription? _dateSelectedEventSub;
+  ///последняя запрошенная страница: ответы приходят всем просмотрщикам, чужие и устаревшие пропускаются
+  int? _requestedPage;
+  ///[followDocuments] - показывать документ, выбранный на вкладке суммаризации; иначе документ открывается [openDocument]
+  ImageViewerService({required this._eventBus, required this._errorService, bool followDocuments = true}) 
   {
     _sub = PageResponse.rustSignalStream.listen((pack) => _onResponse(pack));
-    _documentSelectedEventSub = _eventBus.documentEvents.docSelectedEvent.listen(_onDocumentSelectedEvent);
-    _dateSelectedEventSub = _eventBus.calendarEvents.selectDateEvent.listen(_onDateSelectedEvent);
+    if (followDocuments)
+    {
+      _documentSelectedEventSub = _eventBus.documentEvents.docSelectedEvent.listen(_onDocumentSelectedEvent);
+      _dateSelectedEventSub = _eventBus.calendarEvents.selectDateEvent.listen(_onDateSelectedEvent);
+    }
   }
   
   void _onResponse(RustSignalPack<PageResponse> signal)
   {
-    //страница от ранее выбранного документа, пришла после переключения
-    if (signal.message.docId != provider.docId) return;
+    //страница от ранее выбранного документа или другого просмотрщика
+    if (signal.message.docId != provider.docId || signal.message.pageNumber != _requestedPage) return;
     int pageNum = signal.message.pageNumber;
     provider.changePage(pageNum, signal.binary);
   }
   void _onDocumentSelectedEvent(DocSelectedEvent event)
   {
-    provider.setDocument(event.doc.docId, 1, event.doc.pagesCount);
-    requestPage(1);
+    openDocument(event.doc.docId, event.doc.pagesCount, 1);
+  }
+
+  ///Показывает страницу [page] документа; у того же документа страницы берутся из кэша
+  void openDocument(String docId, int pagesCount, int page)
+  {
+    if (provider.currentImage == null || provider.docId != docId)
+    {
+      provider.setDocument(docId, page, pagesCount);
+      _requestedPage = null;
+    }
+    requestPage(page);
   }
   void _onDateSelectedEvent(_)
   {
@@ -47,6 +63,7 @@ class ImageViewerService
     else
     {
       provider.requestPageState(pageNum);
+      _requestedPage = pageNum;
       PageRequest(id: provider.docId, pageNumber: pageNum).sendSignalToRust();
     }
   }
@@ -78,8 +95,8 @@ class ImageViewerService
   Future<void> dispose() async 
   {
     await _sub.cancel();
-    _documentSelectedEventSub.cancel();
-    _dateSelectedEventSub.cancel();
+    await _documentSelectedEventSub?.cancel();
+    await _dateSelectedEventSub?.cancel();
     provider.dispose();
   }
 }

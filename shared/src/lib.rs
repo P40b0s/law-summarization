@@ -25,6 +25,11 @@ pub mod routes
     pub const CHECKS_REPORTS: &str = v1!("/checks/reports");
     /// POST [`CheckReportRequest`](super::CheckReportRequest) -> [`CheckReportResponse`](super::CheckReportResponse)
     pub const CHECKS_REPORT: &str = v1!("/checks/report");
+    /// POST [`CancelCheckRequest`](super::CancelCheckRequest) -> 202, 404 - нет отчета, 400 - отчет уже завершен
+    pub const CHECKS_CANCEL: &str = v1!("/checks/cancel");
+    /// POST [`RecheckDocumentRequest`](super::RecheckDocumentRequest) -> 202, 404 - нет документа в отчете,
+    /// 400 - документ уже проверяется повторно
+    pub const CHECKS_RECHECK: &str = v1!("/checks/recheck");
 }
 
 mod checks;
@@ -160,6 +165,17 @@ pub enum SseMessage
     {
         date: String,
         state: DateState
+    },
+    /// Отчет проверки изменился: поставлен в очередь, запущен, проверен очередной документ, завершен.
+    /// Текущее состояние при подключении не отправляется: клиент подписывается, затем запрашивает список отчетов
+    CheckReportUpdate
+    {
+        report: CheckReportInfo
+    },
+    /// Документ проверен повторно (после события приходит и `CheckReportUpdate` с новым числом проблем)
+    DocumentRechecked
+    {
+        recheck: DocumentRecheckInfo
     }
 }
 

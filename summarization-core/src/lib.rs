@@ -356,16 +356,29 @@ impl SummarizationService
 
     /// Распознанный текст страницы для других подсервисов: из кэша, иначе распознается моделью с приоритетом
     /// `priority` и сохраняется в кэш (суммаризация документа потом его использует)
-    pub async fn page_text(&self, card: &PublicationDocumentCard, page: u32, priority: Priority) -> anyhow::Result<String>
+    pub async fn page_text(&self, card: &PublicationDocumentCard, page: u32, priority: Priority, fresh: bool) -> anyhow::Result<String>
     {
-        let (tx, rx) = oneshot::channel();
-        self.databse_service.send(DbCommand::GetPage { eo_number: card.eo_number.clone(), page: i64::from(page), respond: tx }).await?;
-        if let Some(cached) = rx.await??
+        // fresh - распознать заново (документ могли заменить на портале), новый текст заменяет кэш
+        if !fresh
         {
-            return Ok(cached.text);
+            let (tx, rx) = oneshot::channel();
+            self.databse_service.send(DbCommand::GetPage { eo_number: card.eo_number.clone(), page: i64::from(page), respond: tx }).await?;
+            if let Some(cached) = rx.await??
+            {
+                return Ok(cached.text);
+            }
         }
         let ai = self.ai_service.with_priority(priority);
         Ok(self.recognize_page_with(&ai, card, page).await?.0)
+    }
+
+    /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется
+    pub async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str, priority: Priority) -> anyhow::Result<String>
+    {
+        let png = self.publication_service.get_png(&card.id, page).await?;
+        let image = ai_core::png_data_url(&png);
+        let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0)).await?;
+        Ok(completion.content)
     }
 
     /// Скачивает и распознает страницу, при ошибке повторяет один раз. Результат сохраняется в БД

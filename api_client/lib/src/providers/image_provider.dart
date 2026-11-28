@@ -4,9 +4,10 @@ import 'package:flutter/material.dart';
 
 class ImageProvider extends ChangeNotifier
 {
-  late int _currentPage;
-  late int _maxPage;
-  late String _docId;
+  int _currentPage = 0;
+  int _maxPage = 0;
+  //без late: ответы страниц приходят всем просмотрщикам, в том числе еще без документа
+  String _docId = "";
   bool _isPageLoading = true;
   Uint8List? _currentImage;
   Key _imageKey = const ValueKey<int>(1);

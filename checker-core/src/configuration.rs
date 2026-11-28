@@ -33,13 +33,16 @@ pub struct TitleConfiguration
     /// результат `warning` (с отличающимися фрагментами); не ниже верхней границы - `passed`,
     /// ниже нижней - `failed` (наименование на странице не найдено)
     pub warning_similarity: [f32; 2],
+    /// для `warning` - второе мнение модели по изображению первой страницы: совпадает - `passed`,
+    /// не совпадает - `failed`, ответ не получен - остается `warning`
+    pub model_second_opinion: bool,
 }
 
 impl Default for TitleConfiguration
 {
     fn default() -> Self
     {
-        Self { enabled: true, warning_similarity: [0.75, 0.9] }
+        Self { enabled: true, warning_similarity: [0.75, 0.9], model_second_opinion: true }
     }
 }
 

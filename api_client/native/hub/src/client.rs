@@ -12,7 +12,7 @@ use shared::{routes, CalendarRequest, DocumentPublicationDateRequest, DocumentPu
 use tokio::{sync::watch, time::{Instant, sleep}};
 use tracing::error;
 
-use crate::{configuration::Configuration, signals::{ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
+use crate::{configuration::Configuration, signals::{CheckReportUpdated, DocumentRechecked, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
 
 /// Сервер шлет Health раз в 10 сек, но перед отправкой опрашивает llama (таймаут до 5 сек),
 /// поэтому интервал между пингами плавает 5..15 сек. Считаем сервер недоступным только после
@@ -144,6 +144,67 @@ impl ApiClient
         .await?;
         Self::check_response(response).await
         
+    }
+
+    /// POST с JSON-телом и JSON-ответом
+    async fn post_json<Req: serde::Serialize, Resp: DeserializeOwned>(&self, route: &str, req: &Req) -> Result<Resp>
+    {
+        let response = self.post(route, req).await?;
+        Self::check_response(response).await
+    }
+
+    async fn post<Req: serde::Serialize>(&self, route: &str, req: &Req) -> Result<Response>
+    {
+        let url = [&self.url, route].concat();
+        let body = serde_json::to_string(req)?;
+        Ok(self.client.post(url)
+            .body(body)
+            .header(CONTENT_TYPE, "application/json")
+            .send()
+            .await?)
+    }
+
+    pub async fn run_checks(&self, req: &shared::RunChecksRequest) -> Result<shared::RunChecksResponse>
+    {
+        self.post_json(routes::CHECKS_RUN, req).await
+    }
+
+    pub async fn check_reports(&self) -> Result<shared::CheckReportsResponse>
+    {
+        let url = [&self.url, routes::CHECKS_REPORTS].concat();
+        let response = self.client.get(url).send().await?;
+        Self::check_response(response).await
+    }
+
+    pub async fn check_report(&self, req: &shared::CheckReportRequest) -> Result<shared::CheckReportResponse>
+    {
+        self.post_json(routes::CHECKS_REPORT, req).await
+    }
+
+    /// Отмена проверки, ответ без тела; итоговый статус приходит событием SSE
+    pub async fn cancel_check(&self, req: &shared::CancelCheckRequest) -> Result<()>
+    {
+        self.post_accepted(routes::CHECKS_CANCEL, req).await
+    }
+
+    /// Повторная проверка документа, итог приходит событием SSE
+    pub async fn recheck_document(&self, req: &shared::RecheckDocumentRequest) -> Result<()>
+    {
+        self.post_accepted(routes::CHECKS_RECHECK, req).await
+    }
+
+    /// POST без тела ответа
+    async fn post_accepted<Req: serde::Serialize>(&self, route: &str, req: &Req) -> Result<()>
+    {
+        let response = self.post(route, req).await?;
+        if response.status().is_success()
+        {
+            Ok(())
+        }
+        else
+        {
+            Err(Self::error_from_response(response).await)
+        }
     }
 
     async fn check_response<T: DeserializeOwned>(response: Response) -> Result<T>
@@ -300,7 +361,15 @@ impl ApiClient
                     date,
                     state: state.into()
                 }.send_signal_to_dart();
-            }
+            },
+            SseMessage::CheckReportUpdate { report } =>
+            {
+                CheckReportUpdated { report: report.into() }.send_signal_to_dart();
+            },
+            SseMessage::DocumentRechecked { recheck } =>
+            {
+                DocumentRechecked::from(recheck).send_signal_to_dart();
+            },
         }
     }
      

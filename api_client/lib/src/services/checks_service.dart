@@ -1,0 +1,140 @@
+import 'dart:async';
+import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/providers/checks_provider.dart';
+import 'package:api_client/src/services/error_service.dart';
+import 'package:api_client/src/services/image_viewer_service.dart';
+import 'package:intl/intl.dart';
+
+///Вкладка «Проверки»: отчеты, запуск и отмена проверок. Изменения отчетов приходят из SSE ([CheckReportUpdated])
+class ChecksService
+{
+  final ChecksProvider provider = ChecksProvider();
+  final ErrorService _errorService;
+  ///просмотр страниц документов из отчета, отдельный от вкладки суммаризации
+  final ImageViewerService viewer;
+  final List<StreamSubscription> _subs = [];
+  final _formatter = DateFormat("yyyy-MM-dd");
+  ///запрос результатов выбранного отчета уже отправлен
+  bool _reportRequested = false;
+  ///за время запроса отчет изменился - запросить еще раз после ответа
+  bool _reportDirty = false;
+
+  ChecksService({required this._errorService, required this.viewer})
+  {
+    _subs.add(CheckReportsResponse.rustSignalStream.listen((pack) => provider.setReports(pack.message.reports)));
+    _subs.add(CheckReportResponse.rustSignalStream.listen((pack) => _onReport(pack.message)));
+    _subs.add(CheckReportUpdated.rustSignalStream.listen((pack) => _onUpdated(pack.message.report)));
+    _subs.add(CheckStarted.rustSignalStream.listen((pack) => _onStarted(pack.message.reportId)));
+    _subs.add(DocumentRechecked.rustSignalStream.listen((pack) => _onRechecked(pack.message)));
+    refreshReports();
+  }
+
+  void refreshReports()
+  {
+    CheckReportsRequest().sendSignalToRust();
+    final id = provider.selectedId;
+    if (id != null) _requestReport(id);
+  }
+
+  ///Проверка документов, опубликованных с [from] по [to] включительно
+  void run(DateTime from, DateTime to)
+  {
+    RunChecksRequest(from: _formatter.format(from), to: _formatter.format(to)).sendSignalToRust();
+  }
+
+  void cancel(int id)
+  {
+    provider.setCancelling(id);
+    CancelCheckRequest(id: id).sendSignalToRust();
+  }
+
+  ///Повторная проверка документа выбранного отчета: заново с портала и без кэша распознавания
+  void recheck(DocumentChecks doc)
+  {
+    final reportId = provider.selectedId;
+    if (reportId == null) return;
+    provider.setRechecking(reportId, doc.eoNumber, true);
+    RecheckDocumentRequest(reportId: reportId, eoNumber: doc.eoNumber).sendSignalToRust();
+  }
+
+  void _onRechecked(DocumentRechecked result)
+  {
+    provider.setRechecking(result.reportId, result.eoNumber, false);
+    final error = result.error;
+    if (error != null)
+    {
+      _errorService.spawnError('Не удалось повторно проверить документ ${result.eoNumber}: $error');
+    }
+    else if (result.valid)
+    {
+      _errorService.spawnError('Документ ${result.eoNumber} теперь валиден: ${result.complexName}', severity: ErrorSeverity.success);
+    }
+    else
+    {
+      _errorService.spawnError('Документ ${result.eoNumber} проверен повторно, проблемы остались', severity: ErrorSeverity.warning);
+    }
+    if (error == null && result.reportId == provider.selectedId) _requestReport(result.reportId);
+  }
+
+  void selectReport(int id)
+  {
+    provider.select(id);
+    _requestReport(id);
+  }
+
+  ///Страница документа из отчета
+  void openPage(DocumentChecks doc, int page)
+  {
+    viewer.openDocument(doc.docId, doc.pagesCount, page);
+  }
+
+  void _requestReport(int id)
+  {
+    if (_reportRequested)
+    {
+      _reportDirty = true;
+      return;
+    }
+    _reportRequested = true;
+    CheckReportRequest(id: id).sendSignalToRust();
+  }
+
+  void _onReport(CheckReportResponse response)
+  {
+    _reportRequested = false;
+    provider.setResults(response.report, response.results);
+    final id = provider.selectedId;
+    //выбран другой отчет или выбранный изменился, пока шел запрос
+    if (id != null && (_reportDirty || id != response.report.id))
+    {
+      _reportDirty = false;
+      _requestReport(id);
+    }
+  }
+
+  void _onUpdated(CheckReport report)
+  {
+    final previous = provider.upsert(report);
+    if (report.id != provider.selectedId) return;
+    //результаты меняются только когда проверен очередной документ или отчет завершен
+    if (previous == null || previous.processed != report.processed || previous.status != report.status)
+    {
+      _requestReport(report.id);
+    }
+  }
+
+  void _onStarted(int id)
+  {
+    _errorService.spawnError('Проверка поставлена в очередь, отчет № $id', severity: ErrorSeverity.success);
+    selectReport(id);
+  }
+
+  Future<void> dispose() async
+  {
+    for (final sub in _subs)
+    {
+      await sub.cancel();
+    }
+    provider.dispose();
+  }
+}

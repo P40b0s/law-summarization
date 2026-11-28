@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use publication_core::PublicationDocumentCard;
-use shared::{CheckReportInfo, CheckResult, ReportStatus, ReportTrigger};
+use shared::{CheckReportInfo, CheckResult, CheckStatus, ReportStatus, ReportTrigger};
 use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow}};
 use utilites::Date;
 
@@ -80,74 +80,133 @@ impl ReportStore
         Ok(Self { pool })
     }
 
-    pub async fn create_report(&self, from: NaiveDate, to: NaiveDate, trigger: ReportTrigger) -> Result<i64>
+    /// Новый отчет в очереди
+    pub async fn create_report(&self, from: NaiveDate, to: NaiveDate, trigger: ReportTrigger) -> Result<CheckReportInfo>
     {
-        let id = sqlx::query("INSERT INTO check_reports (created_at, date_from, date_to, trigger, status) VALUES (?, ?, ?, ?, ?)")
+        let row = sqlx::query(concat!("INSERT INTO check_reports (created_at, date_from, date_to, trigger, status) VALUES (?, ?, ?, ?, ?) RETURNING ", report_columns!()))
             .bind(Local::now().timestamp())
             .bind(from.to_string())
             .bind(to.to_string())
             .bind(trigger.as_str())
             .bind(ReportStatus::Queued.as_str())
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
-            .context("Не удалось создать отчет проверки")?
-            .last_insert_rowid();
-        Ok(id)
+            .context("Не удалось создать отчет проверки")?;
+        report_from_row(&row)
     }
 
-    pub async fn set_running(&self, id: i64, documents: usize) -> Result<()>
+    /// Воркер берет отчет из очереди. `None` - отчет уже не в очереди (отменен)
+    pub async fn claim(&self, id: i64) -> Result<Option<CheckReportInfo>>
     {
-        sqlx::query("UPDATE check_reports SET status = ?, documents = ? WHERE id = ?")
+        sqlx::query(concat!("UPDATE check_reports SET status = ? WHERE id = ? AND status = ? RETURNING ", report_columns!()))
             .bind(ReportStatus::Running.as_str())
+            .bind(id)
+            .bind(ReportStatus::Queued.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .context("Не удалось запустить отчет проверки")?
+            .as_ref()
+            .map(report_from_row)
+            .transpose()
+    }
+
+    /// Отмена отчета в очереди. `None` - отчет не в очереди
+    pub async fn cancel_queued(&self, id: i64) -> Result<Option<CheckReportInfo>>
+    {
+        sqlx::query(concat!("UPDATE check_reports SET status = ?, finished_at = ? WHERE id = ? AND status = ? RETURNING ", report_columns!()))
+            .bind(ReportStatus::Cancelled.as_str())
+            .bind(Local::now().timestamp())
+            .bind(id)
+            .bind(ReportStatus::Queued.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .context("Не удалось отменить отчет проверки")?
+            .as_ref()
+            .map(report_from_row)
+            .transpose()
+    }
+
+    pub async fn status(&self, id: i64) -> Result<Option<ReportStatus>>
+    {
+        sqlx::query_scalar::<_, String>("SELECT status FROM check_reports WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|s| s.parse().map_err(anyhow::Error::msg))
+            .transpose()
+    }
+
+    pub async fn set_documents(&self, id: i64, documents: usize) -> Result<CheckReportInfo>
+    {
+        let row = sqlx::query(concat!("UPDATE check_reports SET documents = ? WHERE id = ? RETURNING ", report_columns!()))
             .bind(documents as i64)
             .bind(id)
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
             .context("Не удалось обновить отчет проверки")?;
-        Ok(())
+        report_from_row(&row)
     }
 
     /// Результаты проверок документа и прогресс отчета - одной транзакцией
-    pub async fn save_results(&self, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<()>
+    pub async fn save_results(&self, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<CheckReportInfo>
     {
         let mut tx = self.pool.begin().await?;
-        for outcome in outcomes
-        {
-            let details = outcome.details.as_ref().map(serde_json::to_string).transpose()?;
-            sqlx::query("INSERT OR REPLACE INTO check_results (report_id, eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(id)
-                .bind(&card.eo_number)
-                .bind(&card.id)
-                .bind(&card.complex_name)
-                .bind(card.pages_count)
-                .bind(outcome.check.as_str())
-                .bind(outcome.status.as_str())
-                .bind(&outcome.message)
-                .bind(details)
-                .execute(&mut *tx)
-                .await?;
-        }
+        insert_results(&mut tx, id, card, outcomes).await?;
         let problem = i64::from(outcomes.iter().any(Outcome::is_problem));
-        sqlx::query("UPDATE check_reports SET processed = processed + 1, problems = problems + ? WHERE id = ?")
+        let row = sqlx::query(concat!("UPDATE check_reports SET processed = processed + 1, problems = problems + ? WHERE id = ? RETURNING ", report_columns!()))
             .bind(problem)
             .bind(id)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
         tx.commit().await.context("Не удалось сохранить результаты проверки")?;
-        Ok(())
+        report_from_row(&row)
     }
 
-    pub async fn finish(&self, id: i64, status: ReportStatus, error: Option<&str>) -> Result<()>
+    /// Есть ли документ в результатах отчета
+    pub async fn has_document(&self, id: i64, eo_number: &str) -> Result<bool>
     {
-        sqlx::query("UPDATE check_reports SET status = ?, error = ?, finished_at = ? WHERE id = ?")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_results WHERE report_id = ? AND eo_number = ?")
+            .bind(id)
+            .bind(eo_number)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count > 0)
+    }
+
+    /// Результаты повторной проверки документа заменяют прежние, число проблем отчета пересчитывается
+    pub async fn replace_results(&self, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<CheckReportInfo>
+    {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM check_results WHERE report_id = ? AND eo_number = ?")
+            .bind(id)
+            .bind(&card.eo_number)
+            .execute(&mut *tx)
+            .await?;
+        insert_results(&mut tx, id, card, outcomes).await?;
+        let row = sqlx::query(concat!("UPDATE check_reports SET problems = (SELECT COUNT(DISTINCT eo_number) FROM check_results \
+            WHERE report_id = ? AND status IN (?, ?, ?)) WHERE id = ? RETURNING ", report_columns!()))
+            .bind(id)
+            .bind(CheckStatus::Warning.as_str())
+            .bind(CheckStatus::Failed.as_str())
+            .bind(CheckStatus::Error.as_str())
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await.context("Не удалось сохранить результаты повторной проверки")?;
+        report_from_row(&row)
+    }
+
+    pub async fn finish(&self, id: i64, status: ReportStatus, error: Option<&str>) -> Result<CheckReportInfo>
+    {
+        let row = sqlx::query(concat!("UPDATE check_reports SET status = ?, error = ?, finished_at = ? WHERE id = ? RETURNING ", report_columns!()))
             .bind(status.as_str())
             .bind(error)
             .bind(Local::now().timestamp())
             .bind(id)
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
             .context("Не удалось завершить отчет проверки")?;
-        Ok(())
+        report_from_row(&row)
     }
 
     /// Отчеты, которые не завершились до остановки сервиса
@@ -164,7 +223,8 @@ impl ReportStore
         Ok(result.rows_affected())
     }
 
-    /// Есть ли за день отчет по расписанию, который выполнен или выполняется (неудачный проверяется заново)
+    /// Есть ли за день отчет по расписанию: выполнен, выполняется или отменен оператором (неудачный и прерванный
+    /// остановкой сервиса проверяются заново)
     pub async fn has_scheduled(&self, day: NaiveDate) -> Result<bool>
     {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_reports WHERE trigger = ? AND date_from = ? AND status <> ?")
@@ -227,6 +287,27 @@ impl ReportStore
     }
 }
 
+async fn insert_results(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<()>
+{
+    for outcome in outcomes
+    {
+        let details = outcome.details.as_ref().map(serde_json::to_string).transpose()?;
+        sqlx::query("INSERT OR REPLACE INTO check_results (report_id, eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(&card.eo_number)
+            .bind(&card.id)
+            .bind(&card.complex_name)
+            .bind(card.pages_count)
+            .bind(outcome.check.as_str())
+            .bind(outcome.status.as_str())
+            .bind(&outcome.message)
+            .bind(details)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 fn report_from_row(row: &SqliteRow) -> Result<CheckReportInfo>
 {
     Ok(CheckReportInfo
@@ -277,11 +358,27 @@ pub fn naive_to_date(date: NaiveDate) -> Date
     Date::new_date(date.day(), date.month(), date.year() as u32)
 }
 
+/// карточка документа для тестов
+#[cfg(test)]
+pub(crate) fn test_card(eo: &str) -> PublicationDocumentCard
+{
+    // from_str: даты в карточке десериализуются из заимствованной строки
+    let mut card: PublicationDocumentCard = serde_json::from_str(&serde_json::json!({
+        "eoNumber": eo, "hasSvg": false, "zipFileLength": null, "publishDateShort": "2026-11-20T00:00:00",
+        "complexName": "Указ Президента Российской Федерации от 20.11.2026 № 1", "pagesCount": 3, "pdfFileLength": 1,
+        "jdRegNumber": null, "jdRegDate": "", "title": "", "viewDate": "2026-11-20T00:00:00", "id": "id",
+        "number": "1", "documentTypeId": "t", "signatoryAuthorityId": "s", "documentDate": "2026-11-20T00:00:00"
+    }).to_string()).unwrap_or_else(|e| panic!("карточка документа изменилась, поправьте тест: {e}"));
+    card.eo_number = eo.to_owned();
+    card
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
-    use shared::{CheckDetails, CheckKind, CheckStatus};
+    use shared::{CheckDetails, CheckKind};
+    use crate::store::test_card as card;
 
     async fn store() -> ReportStore
     {
@@ -290,32 +387,22 @@ mod tests
         ReportStore::with_pool(pool).await.unwrap()
     }
 
-    fn card(eo: &str) -> PublicationDocumentCard
-    {
-        // from_str: даты в карточке десериализуются из заимствованной строки
-        let mut card: PublicationDocumentCard = serde_json::from_str(&serde_json::json!({
-            "eoNumber": eo, "hasSvg": false, "zipFileLength": null, "publishDateShort": "2026-11-20T00:00:00",
-            "complexName": "Указ Президента Российской Федерации от 20.11.2026 № 1", "pagesCount": 3, "pdfFileLength": 1,
-            "jdRegNumber": null, "jdRegDate": "", "title": "", "viewDate": "2026-11-20T00:00:00", "id": "id",
-            "number": "1", "documentTypeId": "t", "signatoryAuthorityId": "s", "documentDate": "2026-11-20T00:00:00"
-        }).to_string()).unwrap_or_else(|e| panic!("карточка документа изменилась, поправьте тест: {e}"));
-        card.eo_number = eo.to_owned();
-        card
-    }
-
     #[tokio::test]
     async fn report_lifecycle()
     {
         let store = store().await;
         let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
-        let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap();
+        let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
         assert!(store.has_scheduled(day).await.unwrap());
-        store.set_running(id, 2).await.unwrap();
+        assert_eq!(store.claim(id).await.unwrap().unwrap().status, ReportStatus::Running);
+        assert!(store.claim(id).await.unwrap().is_none(), "отчет берется из очереди один раз");
+        store.set_documents(id, 2).await.unwrap();
         let blank = Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, Some("Пустые страницы: 2".to_owned()),
             Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
         store.save_results(id, &card("1"), &[blank]).await.unwrap();
-        store.save_results(id, &card("2"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None, None)]).await.unwrap();
-        store.finish(id, ReportStatus::Done, None).await.unwrap();
+        let progress = store.save_results(id, &card("2"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None, None)]).await.unwrap();
+        assert_eq!((progress.documents, progress.processed, progress.problems), (2, 2, 1));
+        assert_eq!(store.finish(id, ReportStatus::Done, None).await.unwrap().status, ReportStatus::Done);
 
         let (report, results) = store.report(id).await.unwrap().unwrap();
         assert_eq!((report.documents, report.processed, report.problems), (2, 2, 1));
@@ -323,6 +410,18 @@ mod tests
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].details, Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
         assert_eq!(store.reports().await.unwrap().len(), 1);
+
+        // повторная проверка: проблемный документ стал валидным
+        assert!(store.has_document(id, "1").await.unwrap());
+        assert!(!store.has_document(id, "3").await.unwrap());
+        let fixed = Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None,
+            Some(CheckDetails::BlankPages { blank_pages: vec![], error_pages: vec![], pages_checked: 3 }));
+        let report = store.replace_results(id, &card("1"), &[fixed]).await.unwrap();
+        assert_eq!((report.processed, report.problems), (2, 0));
+        let (_, results) = store.report(id).await.unwrap().unwrap();
+        assert_eq!((results.len(), results[0].status), (2, CheckStatus::Passed));
+        let broken = Outcome::new(CheckKind::BlankPages, CheckStatus::Error, Some("нет страницы".to_owned()), None);
+        assert_eq!(store.replace_results(id, &card("2"), &[broken]).await.unwrap().problems, 1);
 
         assert_eq!(store.delete_older_than(30).await.unwrap(), 0);
         // отчет 31-дневной давности
@@ -344,5 +443,21 @@ mod tests
         // ручная проверка не заменяет проверку по расписанию
         store.create_report(day, day, ReportTrigger::Manual).await.unwrap();
         assert!(!store.has_scheduled(day).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_report()
+    {
+        let store = store().await;
+        let day = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
+        let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+        let cancelled = store.cancel_queued(id).await.unwrap().unwrap();
+        assert_eq!(cancelled.status, ReportStatus::Cancelled);
+        assert!(cancelled.finished_at.is_some());
+        assert!(store.claim(id).await.unwrap().is_none(), "отмененный отчет воркер пропускает");
+        assert!(store.cancel_queued(id).await.unwrap().is_none());
+        assert_eq!(store.status(id).await.unwrap(), Some(ReportStatus::Cancelled));
+        assert_eq!(store.status(id + 1).await.unwrap(), None);
+        assert!(store.has_scheduled(day).await.unwrap(), "отмененная оператором проверка по расписанию не повторяется");
     }
 }
