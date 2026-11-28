@@ -1,6 +1,7 @@
 //! Проверки опубликованных документов (пустые страницы и др.) с отчетами, которые хранятся `report_days` дней.
 //!
-//! Проверки выполняются по очереди одним воркером. По расписанию: при старте и каждую ночь в `run_at`
+//! Проверяются все документы, опубликованные за день (без фильтра подписантов суммаризации, включая
+//! региональные). Проверки выполняются по очереди одним воркером. По расписанию: при старте и каждую ночь в `run_at`
 //! проверяются прошедшие `retro_days` дней, за которые еще нет отчета (отчет по расписанию - один на день).
 //! Вручную - через API за дату или период.
 //! Если проверке нужна модель, она работает через `AiService` с `Priority::Low` и ждет суммаризацию.
@@ -33,7 +34,7 @@ const EVENTS: usize = 64;
 /// Откуда берутся документы и страницы (порт). Адаптер к порталу - [`PortalService`]
 pub trait DocumentSource: Send + Sync + 'static
 {
-    /// документы, опубликованные в этот день
+    /// все документы, опубликованные в этот день
     fn documents(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<Vec<PublicationDocumentCard>>> + Send;
     /// актуальная карточка документа
     fn document(&self, eo_number: &str) -> impl Future<Output = anyhow::Result<PublicationDocumentCard>> + Send;
@@ -45,7 +46,7 @@ impl DocumentSource for PortalService
 {
     async fn documents(&self, date: NaiveDate) -> anyhow::Result<Vec<PublicationDocumentCard>>
     {
-        self.search_documents(&naive_to_date(date)).await
+        self.search_all_documents(&naive_to_date(date)).await
     }
     async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
     {
@@ -143,6 +144,8 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             rechecking: Mutex::new(HashSet::new()),
         });
         tokio::spawn(Arc::clone(&service).worker(receiver));
+        // ротация отчетов не зависит от расписания проверок
+        tokio::spawn(Arc::clone(&service).cleanup_daily());
         if service.configuration.scheduled
         {
             tokio::spawn(Arc::clone(&service).schedule());
@@ -381,13 +384,22 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         Ok((!failed_days.is_empty()).then(|| format!("Не удалось получить документы за {}", failed_days.join(", "))))
     }
 
-    /// Все проверки документа, документы любого размера проверяются целиком.
+    /// Все проверки документа. У документов длиннее `max_pages` пустые страницы не ищутся (тысячи страниц
+    /// скачивать каждую ночь), наименованию нужна только первая страница.
     /// `fresh` - текст страниц распознается заново, без кэша
     async fn check_document(&self, card: &PublicationDocumentCard, fresh: bool) -> Vec<Outcome>
     {
         let cfg = &self.configuration;
         // пустые страницы - сеть и CPU, наименование - модель: выполняются одновременно
-        let blank = checks::blank_pages::run(&*self.source, card, cfg.blank_page, cfg.download_parallel);
+        let blank = async
+        {
+            if card.pages_count > cfg.max_pages
+            {
+                let message = format!("Документ больше {} страниц ({}), пустые страницы не проверяются", cfg.max_pages, card.pages_count);
+                return Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Skipped, Some(message), None);
+            }
+            checks::blank_pages::run(&*self.source, card, cfg.blank_page, cfg.download_parallel).await
+        };
         if !cfg.title.enabled
         {
             return vec![blank.await];
@@ -401,7 +413,6 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     {
         loop
         {
-            self.cleanup().await;
             self.enqueue_missing_days().await;
             let wait = until_next(Local::now().naive_local(), self.configuration.run_at);
             info!("Следующая проверка документов по расписанию через {} мин", wait.as_secs() / 60);
@@ -428,6 +439,18 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                 }
                 Err(e) => error!("Ошибка чтения отчетов проверок: {:#}", e),
             }
+        }
+    }
+
+    /// Удаление отчетов старше `report_days` при старте и раз в сутки
+    async fn cleanup_daily(self: Arc<Self>)
+    {
+        let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop
+        {
+            interval.tick().await;
+            self.cleanup().await;
         }
     }
 
@@ -634,6 +657,24 @@ mod tests
         assert!(response.results.iter().all(|r| r.status != shared::CheckStatus::Failed), "{:?}", response.results);
         // повторная проверка завершена - можно запускать снова
         assert_eq!(service.recheck(report.id, "1".to_owned()).await.unwrap(), Recheck::Started);
+        for suffix in ["", "-wal", "-shm"]
+        {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[tokio::test]
+    async fn long_document_skips_blank_pages()
+    {
+        let path = std::env::temp_dir().join(format!("checker-max-pages-{}.sq3", std::process::id()));
+        // у тестовой карточки 3 страницы, страницы Stuck не скачиваются никогда: без лимита тест зависнет
+        let configuration = CheckerConfiguration { scheduled: false, max_pages: 2, ..CheckerConfiguration::default() };
+        let source = Arc::new(Stuck);
+        let service = CheckerService::start(configuration, Arc::clone(&source), source, path.to_str().unwrap()).await.unwrap();
+        let outcomes = tokio::time::timeout(Duration::from_secs(5), service.check_document(&store::test_card("1"), false)).await.unwrap();
+        let blank = outcomes.iter().find(|o| o.check == shared::CheckKind::BlankPages).unwrap();
+        assert_eq!(blank.status, shared::CheckStatus::Skipped);
+        assert!(blank.message.as_deref().unwrap().contains("больше 2 страниц (3)"), "{:?}", blank.message);
         for suffix in ["", "-wal", "-shm"]
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));

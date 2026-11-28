@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "law-summarization"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "lazy_static"
@@ -2308,7 +2308,7 @@ dependencies = [
 [[package]]
 name = "publication-client"
 version = "0.1.5"
-source = "git+https://github.com/p40b0s/publication_api.git#48aa62a536ce536f881ef4b440caebcb52a7df5e"
+source = "git+https://github.com/p40b0s/publication_api.git#27f56b142e4ca5b03c9d155dce7eb908046e5049"
 dependencies = [
  "anyhow",
  "bytes",

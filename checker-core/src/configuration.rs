@@ -18,6 +18,8 @@ pub struct CheckerConfiguration
     pub max_period_days: u32,
     /// сколько страниц одного документа скачивается одновременно
     pub download_parallel: usize,
+    /// у документов длиннее пустые страницы не ищутся (`skipped`), наименование проверяется
+    pub max_pages: u32,
     pub blank_page: BlankPageConfiguration,
     pub title: TitleConfiguration,
 }
@@ -72,9 +74,10 @@ impl Default for CheckerConfiguration
             scheduled: true,
             retro_days: 5,
             run_at: NaiveTime::from_hms_opt(2, 0, 0).expect("корректное время"),
-            report_days: 30,
+            report_days: 60,
             max_period_days: 31,
             download_parallel: 4,
+            max_pages: 1000,
             blank_page: BlankPageConfiguration::default(),
             title: TitleConfiguration::default(),
         }
@@ -106,6 +109,7 @@ impl CheckerConfiguration
         check(self.report_days > 0, "checker.report_days должен быть больше 0");
         check(self.max_period_days > 0, "checker.max_period_days должен быть больше 0");
         check(self.download_parallel > 0, "checker.download_parallel должен быть больше 0");
+        check(self.max_pages > 0, "checker.max_pages должен быть больше 0");
         check(self.blank_page.ink_threshold > 0, "checker.blank_page.ink_threshold должен быть больше 0");
         check((0.0..1.0).contains(&self.blank_page.min_ink_ratio), "checker.blank_page.min_ink_ratio должен быть от 0 до 1");
         check(self.blank_page.margin_percent < 50, "checker.blank_page.margin_percent должен быть меньше 50");

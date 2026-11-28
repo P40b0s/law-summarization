@@ -1,3 +1,4 @@
+use anyhow::Context;
 use bytes::Bytes;
 use publication_client::{PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient};
 use utilites::Date;
@@ -47,15 +48,15 @@ impl<T: PublicationApiClient> PublicationService<T>
     {
         self.client.get_image_by_id(doc_id, number).await
     }
+    /// Документы подписантов из конфигурации, опубликованные в день `date`.
+    /// Ошибка поиска по любому подписанту - ошибка: неполный список нельзя выдавать за полный
     pub async fn search_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
         for signatory in &self.configuration.signatories
         {
-            let docs = self.client.search_documents(date, &signatory.id().to_owned(), None).await.unwrap_or_else(|e| {
-                tracing::error!("Failed to search documents for date {} and signatory {}: {}", date, signatory.id(), e);
-                vec![]
-            });
+            let docs = self.client.search_documents(date, Some(signatory.id()), None).await
+                .with_context(|| format!("Не удалось получить документы за {} подписанта {}", date, signatory.id()))?;
             for doc in docs
             {
                 // фильтр по видам документов подписанта, один документ может найтись у нескольких подписантов
@@ -66,6 +67,13 @@ impl<T: PublicationApiClient> PublicationService<T>
             }
         }
         Ok(documents)
+    }
+
+    /// Все документы, опубликованные в день `date`, без фильтра подписантов (включая региональные)
+    pub async fn search_all_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>
+    {
+        self.client.search_documents(date, None, None).await
+            .with_context(|| format!("Не удалось получить документы за {}", date))
     }
 }
 
