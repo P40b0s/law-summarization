@@ -7,6 +7,7 @@ edition = "2024"
 shared ={ path = "../shared"}
 ai-core = { path = "../ai-core" }
 publication-core = { path = "../publication-core" }
+ocr-core = { path = "../ocr-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

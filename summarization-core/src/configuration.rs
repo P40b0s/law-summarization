@@ -10,6 +10,44 @@ pub struct CoreConfiguration
     pub processing: ProcessingConfiguration,
     #[serde(default)]
     pub storage: StorageConfiguration,
+    #[serde(default)]
+    pub ocr: OcrConfiguration,
+}
+
+/// `[ocr]` - распознавание текста страниц для суммаризации и проверок: Tesseract по сканам 300 dpi из PDF
+/// документа (замер в TODO.md: точнее и в разы быстрее модели). PDF не получен или больше `max_pdf_mb` - ошибка
+/// документа. Модель - подстраховка отдельных страниц: распознает по изображению ~78 dpi, если Tesseract не справился
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct OcrConfiguration
+{
+    /// потоков Tesseract (страниц одновременно), 0 - половина ядер, но не больше 8.
+    /// Память: ~45 МБ на поток (страница A4 при 300 dpi)
+    pub threads: usize,
+    /// PDF больше (МБ) не скачивается - ошибка документа.
+    /// PDF держится в памяти, пока распознается документ (суммаризация и проверка - по одному одновременно)
+    pub max_pdf_mb: u64,
+}
+
+impl Default for OcrConfiguration
+{
+    fn default() -> Self
+    {
+        Self { threads: 0, max_pdf_mb: 200 }
+    }
+}
+
+impl OcrConfiguration
+{
+    /// число потоков с учетом `threads = 0`
+    pub fn threads(&self) -> usize
+    {
+        match self.threads
+        {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 8),
+            n => n,
+        }
+    }
 }
 
 /// `[processing]` - расписание и ограничения обработки
@@ -73,6 +111,7 @@ impl CoreConfiguration
             ai: AiConfiguration::new(model),
             processing: ProcessingConfiguration::default(),
             storage: StorageConfiguration::default(),
+            ocr: OcrConfiguration::default(),
         }
     }
 
@@ -86,6 +125,8 @@ impl CoreConfiguration
         check(self.processing.max_pages > 0, "processing.max_pages должен быть больше 0");
         check(self.processing.max_attempts > 0, "processing.max_attempts должен быть больше 0");
         check(!self.storage.database.trim().is_empty(), "storage.database не задан");
+        check(self.ocr.threads <= 64, "ocr.threads больше 64 - вероятно опечатка");
+        check(self.ocr.max_pdf_mb > 0, "ocr.max_pdf_mb должен быть больше 0");
         errors
     }
 }
@@ -114,6 +155,10 @@ mod tests
         let config = parse("[ai]\nmodel = \"qwen\"").unwrap();
         assert_eq!(config.processing.check_period_min, 30);
         assert_eq!(config.storage.database, "law_summaries.sq3");
+        assert!(config.ocr.threads() >= 1);
+        assert_eq!(config.ocr.max_pdf_mb, 200);
+        let config = parse("[ai]\nmodel = \"qwen\"\n[ocr]\nthreads = 3").unwrap();
+        assert_eq!(config.ocr.threads(), 3);
         assert!(config.validate().is_empty());
         // модель обязательна
         assert!(parse("[ai]\nurl = \"http://127.0.0.1:8080\"").is_err());

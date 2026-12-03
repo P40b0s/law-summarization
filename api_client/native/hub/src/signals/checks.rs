@@ -82,7 +82,7 @@ pub struct SaveCheckerSettingsRequest
 #[derive(Serialize, Deserialize, SignalPiece)]
 pub struct CheckerSettings
 {
-    pub max_pages: u32,
+    pub max_pdf_mb: u32,
     pub ink_threshold: u8,
     pub min_ink_ratio: f32,
     pub margin_percent: u8,
@@ -102,7 +102,7 @@ impl From<shared::CheckerSettings> for CheckerSettings
         let (blank, title) = (value.blank_page, value.title);
         Self
         {
-            max_pages: value.max_pages,
+            max_pdf_mb: value.max_pdf_mb,
             ink_threshold: blank.ink_threshold,
             min_ink_ratio: blank.min_ink_ratio,
             margin_percent: blank.margin_percent,
@@ -121,7 +121,7 @@ impl From<CheckerSettings> for shared::CheckerSettings
     {
         Self
         {
-            max_pages: value.max_pages,
+            max_pdf_mb: value.max_pdf_mb,
             blank_page: shared::BlankPageSettings
             {
                 ink_threshold: value.ink_threshold,

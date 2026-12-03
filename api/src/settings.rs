@@ -249,7 +249,9 @@ fn write_signatories(section: &mut dyn TableLike, filters: &[SignatoryFilter], n
 fn write_checker(document: &mut DocumentMut, settings: &CheckerSettings) -> anyhow::Result<()>
 {
     let checker = table(document.as_table_mut(), "checker")?;
-    set(checker, "max_pages", i64::from(settings.max_pages).into());
+    set(checker, "max_pdf_mb", i64::from(settings.max_pdf_mb).into());
+    // до лимита по размеру PDF был лимит по страницам, ключ больше не используется
+    checker.remove("max_pages");
     let blank = &settings.blank_page;
     let table_blank = table(checker, "blank_page")?;
     set(table_blank, "ink_threshold", i64::from(blank.ink_threshold).into());
@@ -347,7 +349,7 @@ mod tests
     fn settings() -> CheckerSettings
     {
         let mut settings = CheckerConfiguration::default().settings();
-        settings.max_pages = 500;
+        settings.max_pdf_mb = 500;
         settings.blank_page.min_ink_ratio = 0.0003;
         settings.blank_page.mark_max_width_percent = 7.5;
         settings.title.warning_similarity = [0.7, 0.92];
@@ -399,10 +401,11 @@ mod tests
     #[test]
     fn replaces_existing_values_and_inline_tables()
     {
-        let mut document: DocumentMut = "[checker]\nmax_pages = 10 # лимит\nreport_days = 7\ntitle = { enabled = true }\n".parse().unwrap();
+        let mut document: DocumentMut = "[checker]\nmax_pdf_mb = 10 # лимит\nmax_pages = 1000\nreport_days = 7\ntitle = { enabled = true }\n".parse().unwrap();
         write_checker(&mut document, &settings()).unwrap();
         let written = document.to_string();
-        assert!(written.contains("max_pages = 500 # лимит"), "{written}");
+        assert!(written.contains("max_pdf_mb = 500 # лимит"), "{written}");
+        assert!(!written.contains("max_pages"), "старый лимит по страницам удален: {written}");
         let config: Config = Figment::new().merge(Toml::string(&written)).extract().unwrap();
         assert_eq!(config.checker.settings(), settings());
         assert_eq!(config.checker.report_days, 7);

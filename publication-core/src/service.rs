@@ -17,6 +17,17 @@ pub struct PublicationService<T: PublicationApiClient>
     /// подписанты суммаризации меняются без перезапуска ([`Self::set_signatories`]), чтение без блокировок
     signatories: ArcSwap<Vec<SignatoryFilter>>,
     authorities: tokio::sync::Mutex<Option<(Instant, Arc<Vec<SignatoryAuthority>>)>>,
+    /// PDF скачивается напрямую, а не через `client`: нужен лимит размера при чтении потока
+    http: reqwest::Client,
+    base_url: String,
+}
+
+/// Результат скачивания PDF с лимитом размера
+pub enum PdfDownload
+{
+    Loaded(Bytes),
+    /// файл больше лимита (`size` - заявленный размер или сколько прочитано до обрыва), в память не загружен
+    TooLarge { size: u64 },
 }
 impl<T: PublicationApiClient> PublicationService<T>
 {
@@ -27,6 +38,13 @@ impl<T: PublicationApiClient> PublicationService<T>
             client,
             signatories: ArcSwap::from_pointee(configuration.signatories),
             authorities: tokio::sync::Mutex::new(None),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                // между кусками ответа, а не на весь файл: большой PDF качается долго, но без пауз
+                .read_timeout(Duration::from_secs(120))
+                .build()
+                .unwrap_or_default(),
+            base_url: configuration.base_url,
         }
     }
 
@@ -86,10 +104,45 @@ impl<T: PublicationApiClient> PublicationService<T>
         Ok(document)
     }
 
+    /// Страница для просмотра: PNG ~78 dpi (640x905 для A4)
     pub async fn get_png(&self, doc_id: &str, number: u32) -> anyhow::Result<Bytes>
     {
         self.client.get_image_by_id(doc_id, number).await
     }
+
+    /// PDF документа: сканы страниц в исходном разрешении (обычно 300 dpi), текстового слоя нет.
+    /// Больше `max_bytes` не загружается: размер проверяется по карточке (`pdfFileLength`, без запроса),
+    /// по заголовку ответа и при чтении потока
+    pub async fn get_pdf(&self, card: &PublicationDocumentCard, max_bytes: u64) -> anyhow::Result<PdfDownload>
+    {
+        if u64::from(card.pdf_file_length) > max_bytes
+        {
+            return Ok(PdfDownload::TooLarge { size: u64::from(card.pdf_file_length) });
+        }
+        let eo_number = &card.eo_number;
+        let mut url = reqwest::Url::parse(&[self.base_url.as_str(), "file/pdf"].concat())?;
+        url.query_pairs_mut().append_pair("eoNumber", eo_number);
+        let mut response = self.http.get(url).send().await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("Не удалось скачать PDF документа {}", eo_number))?;
+        if let Some(size) = response.content_length().filter(|&size| size > max_bytes)
+        {
+            return Ok(PdfDownload::TooLarge { size });
+        }
+        let capacity = response.content_length().unwrap_or(0).min(max_bytes);
+        let mut data = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+        while let Some(chunk) = response.chunk().await.with_context(|| format!("Обрыв загрузки PDF документа {}", eo_number))?
+        {
+            let size = (data.len() + chunk.len()) as u64;
+            if size > max_bytes
+            {
+                return Ok(PdfDownload::TooLarge { size });
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(PdfDownload::Loaded(Bytes::from(data)))
+    }
+
     /// Документы подписантов из конфигурации, опубликованные в день `date`.
     /// Ошибка поиска по любому подписанту - ошибка: неполный список нельзя выдавать за полный
     pub async fn search_documents(&self, date: &Date) -> anyhow::Result<Vec<PublicationDocumentCard>>

@@ -16,5 +16,8 @@ utilites.workspace = true
 bytes.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
-zune-png = "0.5.2"
+ocr-core = { path = "../ocr-core" }
 arc-swap = "1.9.1"
+
+[dev-dependencies]
+zune-png = "0.5.2"

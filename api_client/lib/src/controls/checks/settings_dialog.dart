@@ -18,7 +18,7 @@ class _SettingsDialogState extends State<_SettingsDialog>
 {
   final _form = GlobalKey<FormState>();
   final List<StreamSubscription> _subs = [];
-  final _maxPages = TextEditingController();
+  final _maxPdfMb = TextEditingController();
   final _inkThreshold = TextEditingController();
   final _minInkRatio = TextEditingController();
   final _margin = TextEditingController();
@@ -53,7 +53,7 @@ class _SettingsDialogState extends State<_SettingsDialog>
     final s = response.settings;
     setState(()
     {
-      _maxPages.text = '${s.maxPages}';
+      _maxPdfMb.text = '${s.maxPdfMb}';
       _inkThreshold.text = '${s.inkThreshold}';
       _minInkRatio.text = _number(s.minInkRatio);
       _margin.text = '${s.marginPercent}';
@@ -81,7 +81,7 @@ class _SettingsDialogState extends State<_SettingsDialog>
     if (!_form.currentState!.validate()) return;
     setState(() => _saving = true);
     context.appServices.checksService.saveSettings(CheckerSettings(
-      maxPages: int.parse(_maxPages.text.trim()),
+      maxPdfMb: int.parse(_maxPdfMb.text.trim()),
       inkThreshold: int.parse(_inkThreshold.text.trim()),
       minInkRatio: _parse(_minInkRatio.text)!,
       marginPercent: int.parse(_margin.text.trim()),
@@ -101,7 +101,7 @@ class _SettingsDialogState extends State<_SettingsDialog>
     {
       sub.cancel();
     }
-    for (final c in [_maxPages, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _warningFrom, _warningTo])
+    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _warningFrom, _warningTo])
     {
       c.dispose();
     }
@@ -172,7 +172,7 @@ class _SettingsDialogState extends State<_SettingsDialog>
                     const Text('Применяются со следующего документа без перезапуска сервиса и сохраняются в config.toml. '
                       'Готовые отчеты не пересчитываются: чтобы увидеть результат, проверьте период заново или документ повторно.'),
                     _section('Пустые страницы'),
-                    _field(_maxPages, 'Максимум страниц', 'У документов длиннее пустые страницы не ищутся (наименование проверяется)', _int(1, 1000000)),
+                    _field(_maxPdfMb, 'Максимум PDF, МБ', 'PDF документа больше не скачивается: проверки документа завершаются ошибкой', _int(1, 100000)),
                     _field(_inkThreshold, 'Порог чернил', 'Пиксель темнее (яркость 0-255) считается текстом', _int(1, 255)),
                     _field(_minInkRatio, 'Минимальная доля чернил', 'Страница пустая, если доля темных пикселей меньше (0.0002 = 0.02% площади)', _double(0, 1, maxExclusive: true)),
                     _field(_margin, 'Поля страницы', 'Края, которые не учитываются: номер страницы, следы сканирования', _int(0, 49), suffix: '%'),

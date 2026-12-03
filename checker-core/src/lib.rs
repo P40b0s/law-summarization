@@ -17,9 +17,9 @@ use std::{collections::HashSet, future::Future, sync::{Arc, Mutex}, time::Durati
 use anyhow::Context;
 use futures::StreamExt;
 use arc_swap::ArcSwap;
-use bytes::Bytes;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
-use publication_core::{PortalService, PublicationDocumentCard};
+use publication_core::{PdfDownload, PortalService, PublicationDocumentCard};
+pub use ocr_core::PdfDocument;
 use shared::{CheckReportInfo, CheckReportResponse, DocumentRecheckInfo, ReportStatus, ReportTrigger};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
@@ -40,8 +40,8 @@ pub trait DocumentSource: Send + Sync + 'static
     fn documents(&self, date: NaiveDate) -> impl Future<Output = anyhow::Result<Vec<PublicationDocumentCard>>> + Send;
     /// актуальная карточка документа
     fn document(&self, eo_number: &str) -> impl Future<Output = anyhow::Result<PublicationDocumentCard>> + Send;
-    /// страница документа в PNG, нумерация с 1
-    fn page_png(&self, doc_id: &str, page: u32) -> impl Future<Output = anyhow::Result<Bytes>> + Send;
+    /// PDF документа, не больше `max_bytes`
+    fn pdf(&self, card: &PublicationDocumentCard, max_bytes: u64) -> impl Future<Output = anyhow::Result<PdfDownload>> + Send;
 }
 
 impl DocumentSource for PortalService
@@ -54,20 +54,21 @@ impl DocumentSource for PortalService
     {
         self.fetch_document(eo_number).await
     }
-    async fn page_png(&self, doc_id: &str, page: u32) -> anyhow::Result<Bytes>
+    async fn pdf(&self, card: &PublicationDocumentCard, max_bytes: u64) -> anyhow::Result<PdfDownload>
     {
-        self.get_png(doc_id, page).await
+        self.get_pdf(card, max_bytes).await
     }
 }
 
-/// Модель, которая читает страницы документов (порт). Реализация - суммаризация: кэш страниц или распознавание
-/// моделью с `Priority::Low`, чтобы проверки не мешали суммаризации
+/// Текст страниц документов (порт). Реализация - суммаризация: кэш страниц или распознавание Tesseract по PDF
+/// (подстраховка страницы - модель с `Priority::Low`, чтобы проверки не мешали суммаризации)
 pub trait PageModel: Send + Sync + 'static
 {
     /// ответ модели на вопрос `prompt` по изображению страницы (без кэша)
     fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
-    /// `fresh` - распознать заново, без кэша (повторная проверка: документ могли заменить)
-    fn page_text(&self, card: &PublicationDocumentCard, page: u32, fresh: bool) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// текст страницы из уже скачанного PDF документа. `fresh` - распознать заново, без кэша (повторная
+    /// проверка: документ могли заменить)
+    fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, fresh: bool) -> impl Future<Output = anyhow::Result<String>> + Send;
 }
 
 /// Проверка в очереди
@@ -508,10 +509,9 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
             documents.retain(|d| checked.contains(&d.eo_number) || filter.accepts(&d.signatory_authority_id, &d.document_type_id));
             info!("Отчет проверки {}: подписанты проверок - {} из {} документов", job.report_id, documents.len(), found);
         }
-        // прогресс по страницам, которые действительно проверяются: у документов длиннее max_pages только первая
-        // (наименование). Считается один раз на прогон: смена параметров посреди прогона не сбивает прогресс.
-        // Прогресс проверенных пересчитывается так же (до обновления сервиса считались все страницы)
-        let check_pages: Vec<u32> = documents.iter().map(|d| checked_pages(d, &filter)).collect();
+        // прогресс по страницам документов (проверяются все страницы PDF). Прогресс проверенных пересчитывается
+        // так же (до обновления сервиса у длинных документов считалась только первая страница)
+        let check_pages: Vec<u32> = documents.iter().map(|d| d.pages_count).collect();
         let pages: u64 = check_pages.iter().map(|&p| u64::from(p)).sum();
         let (processed, pages_processed) = documents.iter().zip(&check_pages)
             .filter(|(d, _)| checked.contains(&d.eo_number))
@@ -548,29 +548,60 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         Ok((!failed_days.is_empty()).then(|| format!("Не удалось получить документы за {}", failed_days.join(", "))))
     }
 
-    /// Все проверки документа. У документов длиннее `max_pages` пустые страницы не ищутся (тысячи страниц
-    /// скачивать каждую ночь), наименованию нужна только первая страница.
-    /// `fresh` - текст страниц распознается заново, без кэша
+    /// Все проверки документа по его PDF (скачивается один раз на все проверки). PDF не получен или больше
+    /// `max_pdf_mb` - все проверки документа `error`. `fresh` - текст страниц распознается заново, без кэша
     async fn check_document(&self, card: &PublicationDocumentCard, fresh: bool) -> Vec<Outcome>
     {
         // снимок: параметры не меняются посреди проверки документа
         let cfg = self.configuration.load_full();
-        // пустые страницы - сеть и CPU, наименование - модель: выполняются одновременно
-        let blank = async
+        let pdf = match self.load_pdf(card, cfg.max_pdf_mb).await
         {
-            if card.pages_count > cfg.max_pages
+            Ok(pdf) => pdf,
+            Err(e) =>
             {
-                let message = format!("Документ больше {} страниц ({}), пустые страницы не проверяются", cfg.max_pages, card.pages_count);
-                return Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Skipped, Some(message), None);
+                let message = format!("{:#}", e);
+                warn!("Проверка документа {}: {}", card.eo_number, message);
+                let mut kinds = vec![shared::CheckKind::BlankPages];
+                if cfg.title.enabled
+                {
+                    kinds.push(shared::CheckKind::Title);
+                }
+                return kinds.into_iter().map(|kind| Outcome::new(kind, shared::CheckStatus::Error, Some(message.clone()), None)).collect();
             }
-            checks::blank_pages::run(&*self.source, card, cfg.blank_page, cfg.download_parallel).await
         };
+        // пустые страницы - CPU, наименование - Tesseract и модель: выполняются одновременно
+        let blank = checks::blank_pages::run(&pdf, card, cfg.blank_page, cfg.pages_parallel);
         if !cfg.title.enabled
         {
             return vec![blank.await];
         }
-        let (blank, title) = tokio::join!(blank, checks::title::run(&*self.texts, card, &cfg.title, fresh));
+        let (blank, title) = tokio::join!(blank, checks::title::run(&*self.texts, card, &pdf, &cfg.title, fresh));
         vec![blank, title]
+    }
+
+    /// PDF документа: больше `max_pdf_mb` - ошибка сразу, ошибка загрузки или не PDF - повтор через 5 сек
+    async fn load_pdf(&self, card: &PublicationDocumentCard, max_pdf_mb: u32) -> anyhow::Result<PdfDocument>
+    {
+        let max_bytes = u64::from(max_pdf_mb) * 1024 * 1024;
+        let load = || async
+        {
+            match self.source.pdf(card, max_bytes).await?
+            {
+                PdfDownload::Loaded(data) => anyhow::Ok(Ok(PdfDocument::open(data)?)),
+                PdfDownload::TooLarge { size } => Ok(Err(anyhow::anyhow!("PDF документа больше {} МБ ({} МБ, checker.max_pdf_mb), документ не проверяется",
+                    max_pdf_mb, size.div_ceil(1024 * 1024)))),
+            }
+        };
+        match load().await
+        {
+            Ok(result) => result,
+            Err(e) =>
+            {
+                warn!("Проверка документа {}: {:#}, повтор через 5 сек", card.eo_number, e);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                load().await.context("Не удалось получить PDF документа")?
+            }
+        }
     }
 
     /// Ретро проверка при старте и ночная в `run_at`
@@ -639,12 +670,6 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
 }
 
 /// Сколько ждать до ближайшего `at` (сегодня, если еще не наступило, иначе завтра)
-/// Сколько страниц документа проверяется: все (пустые страницы), у длинных - только первая для наименования
-fn checked_pages(card: &PublicationDocumentCard, cfg: &CheckerConfiguration) -> u32
-{
-    if card.pages_count <= cfg.max_pages { card.pages_count } else { u32::from(cfg.title.enabled) }
-}
-
 fn until_next(now: NaiveDateTime, at: NaiveTime) -> Duration
 {
     let mut next = now.date().and_time(at);
@@ -658,6 +683,49 @@ fn until_next(now: NaiveDateTime, at: NaiveTime) -> Duration
 #[cfg(test)]
 mod tests
 {
+    use bytes::Bytes;
+    /// PDF из `pages` страниц 300x400 pt: белые или с темным блоком на большую часть листа ("текст")
+    pub(crate) fn test_pdf(pages: usize, ink: bool) -> Bytes
+    {
+        let content = if ink { "0 g 40 60 220 280 re f" } else { "" };
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            format!("<< /Type /Pages /Kids [{}] /Count {} >>", (0..pages).map(|i| format!("{} 0 R", 3 + 2 * i)).collect::<Vec<_>>().join(" "), pages),
+        ];
+        for i in 0..pages
+        {
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents {} 0 R /Resources << >> >>", 4 + 2 * i));
+            objects.push(format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content));
+        }
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (i, object) in objects.iter().enumerate()
+        {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, object));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        for offset in offsets
+        {
+            pdf.push_str(&format!("{:010} 00000 n \n", offset));
+        }
+        pdf.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", objects.len() + 1, xref));
+        Bytes::from(pdf)
+    }
+
+    #[test]
+    fn test_pdf_renders()
+    {
+        let blank = PdfDocument::open(test_pdf(3, false)).unwrap();
+        assert_eq!(blank.page_count(), 3);
+        let page = blank.render_gray(2, 72).unwrap();
+        assert_eq!((page.width, page.height), (300, 400));
+        assert!(page.pixels.iter().all(|&p| p == 255));
+        let page = PdfDocument::open(test_pdf(1, true)).unwrap().render_gray(1, 72).unwrap();
+        assert!(page.pixels.iter().filter(|&&p| p < 128).count() > 50_000);
+    }
+
     use super::*;
 
     fn dt(s: &str) -> NaiveDateTime
@@ -677,14 +745,14 @@ mod tests
         {
             Ok(store::test_card(eo_number))
         }
-        async fn page_png(&self, _: &str, _: u32) -> anyhow::Result<Bytes>
+        async fn pdf(&self, _: &PublicationDocumentCard, _: u64) -> anyhow::Result<publication_core::PdfDownload>
         {
             std::future::pending().await
         }
     }
     impl PageModel for Stuck
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
         {
             std::future::pending().await
         }
@@ -777,18 +845,15 @@ mod tests
         {
             Ok(store::test_card(eo_number))
         }
-        async fn page_png(&self, _: &str, _: u32) -> anyhow::Result<Bytes>
+        async fn pdf(&self, _: &PublicationDocumentCard, _: u64) -> anyhow::Result<publication_core::PdfDownload>
         {
-            use zune_png::{PngEncoder, zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions}};
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut png = Vec::new();
-            PngEncoder::new(&[255u8; 100], EncoderOptions::new(10, 10, ColorSpace::Luma, BitDepth::Eight)).encode(&mut png).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            Ok(Bytes::from(png))
+            Ok(publication_core::PdfDownload::Loaded(test_pdf(3, false)))
         }
     }
     impl PageModel for Counting
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
         {
             anyhow::bail!("наименование не проверяется")
         }
@@ -821,7 +886,7 @@ mod tests
         let report = wait_for(&mut events, |r| r.id == id && r.status != ReportStatus::Queued && r.status != ReportStatus::Running).await;
         assert_eq!(report.status, ReportStatus::Done, "старая отмена не должна останавливать продолженный отчет");
         assert_eq!((report.documents, report.processed, report.pages, report.pages_processed), (2, 2, 6, 6), "прогресс проверенных пересчитан");
-        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "скачаны страницы только непроверенного документа");
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 1, "скачан PDF только непроверенного документа");
         assert_eq!(service.resume(id).await.unwrap(), Resume::NotResumable(ReportStatus::Done));
         assert_eq!(service.resume(id + 100).await.unwrap(), Resume::NotFound);
         for suffix in ["", "-wal", "-shm"]
@@ -849,12 +914,12 @@ mod tests
         let report = wait_for(&mut events, |r| r.id == scheduled && r.status == ReportStatus::Done).await;
         // документ 1 - скопированная проблема, документ 2 - белые страницы тестового источника
         assert_eq!((report.documents, report.processed, report.problems, report.pages_processed), (2, 2, 2, 6));
-        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "проверен только новый документ");
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 1, "проверен только новый документ");
 
         // ручная проверка того же дня - все заново
         let again = service.run_manual(day, day).await.unwrap();
         wait_for(&mut events, |r| r.id == again && r.status == ReportStatus::Done).await;
-        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 9);
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3);
         for suffix in ["", "-wal", "-shm"]
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
@@ -920,7 +985,7 @@ mod tests
             }
         }).await.expect("отчет не продолжился");
         assert_eq!((report.processed, report.pages_processed), (2, 6));
-        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "проверен только оставшийся документ");
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 1, "проверен только оставшийся документ");
         // расписание не создало за тот же день новый отчет
         assert_eq!(service.reports().await.unwrap().len(), 1);
         for suffix in ["", "-wal", "-shm"]
@@ -941,25 +1006,14 @@ mod tests
         {
             Ok(store::test_card(eo_number))
         }
-        async fn page_png(&self, _: &str, _: u32) -> anyhow::Result<Bytes>
+        async fn pdf(&self, _: &PublicationDocumentCard, _: u64) -> anyhow::Result<publication_core::PdfDownload>
         {
-            use zune_png::{PngEncoder, zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions}};
-            const W: usize = 300;
-            const H: usize = 400;
-            // белая страница, "текст" - темный блок на большую часть листа
-            let mut pixels = vec![250u8; W * H];
-            for y in 60..340
-            {
-                pixels[y * W + 40..y * W + 260].fill(20);
-            }
-            let mut png = Vec::new();
-            PngEncoder::new(&pixels, EncoderOptions::new(W, H, ColorSpace::Luma, BitDepth::Eight)).encode(&mut png).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            Ok(Bytes::from(png))
+            Ok(publication_core::PdfDownload::Loaded(test_pdf(3, true)))
         }
     }
     impl PageModel for Fixed
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, fresh: bool) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, fresh: bool) -> anyhow::Result<String>
         {
             assert!(fresh, "повторная проверка распознает страницы заново");
             Ok(String::new())
@@ -1006,34 +1060,56 @@ mod tests
         }
     }
 
-    #[tokio::test]
-    async fn long_document_skips_blank_pages()
+    /// PDF больше лимита (размер из карточки, без запроса) - обе проверки документа `error`
+    struct TooLarge;
+    impl DocumentSource for TooLarge
     {
-        let path = std::env::temp_dir().join(format!("checker-max-pages-{}.sq3", std::process::id()));
-        // у тестовой карточки 3 страницы, страницы Stuck не скачиваются никогда: без лимита тест зависнет
-        let configuration = CheckerConfiguration { scheduled: false, max_pages: 2, ..CheckerConfiguration::default() };
-        let source = Arc::new(Stuck);
+        async fn documents(&self, _: NaiveDate) -> anyhow::Result<Vec<PublicationDocumentCard>>
+        {
+            Ok(vec![store::test_card("1")])
+        }
+        async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
+        {
+            Ok(store::test_card(eo_number))
+        }
+        async fn pdf(&self, _: &PublicationDocumentCard, max_bytes: u64) -> anyhow::Result<publication_core::PdfDownload>
+        {
+            assert_eq!(max_bytes, 2 * 1024 * 1024);
+            Ok(publication_core::PdfDownload::TooLarge { size: 300 * 1024 * 1024 })
+        }
+    }
+    impl PageModel for TooLarge
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
+        {
+            panic!("без PDF наименование не проверяется")
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            panic!("без PDF наименование не проверяется")
+        }
+    }
+
+    #[tokio::test]
+    async fn too_large_pdf_is_error()
+    {
+        let path = std::env::temp_dir().join(format!("checker-max-pdf-{}.sq3", std::process::id()));
+        let configuration = CheckerConfiguration { scheduled: false, max_pdf_mb: 2, ..CheckerConfiguration::default() };
+        let source = Arc::new(TooLarge);
         let service = CheckerService::start(configuration, Arc::clone(&source), source, path.to_str().unwrap()).await.unwrap();
-        let outcomes = tokio::time::timeout(Duration::from_secs(5), service.check_document(&store::test_card("1"), false)).await.unwrap();
-        let blank = outcomes.iter().find(|o| o.check == shared::CheckKind::BlankPages).unwrap();
-        assert_eq!(blank.status, shared::CheckStatus::Skipped);
-        assert!(blank.message.as_deref().unwrap().contains("больше 2 страниц (3)"), "{:?}", blank.message);
+        let started = std::time::Instant::now();
+        let outcomes = service.check_document(&store::test_card("1"), false).await;
+        assert!(started.elapsed() < Duration::from_secs(5), "без повтора");
+        assert_eq!(outcomes.iter().map(|o| o.check).collect::<Vec<_>>(), [shared::CheckKind::BlankPages, shared::CheckKind::Title]);
+        for outcome in &outcomes
+        {
+            assert_eq!(outcome.status, shared::CheckStatus::Error);
+            assert!(outcome.message.as_deref().unwrap().contains("больше 2 МБ (300 МБ"), "{:?}", outcome.message);
+        }
         for suffix in ["", "-wal", "-shm"]
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
-    }
-
-    #[test]
-    fn progress_counts_only_checked_pages()
-    {
-        let mut cfg = CheckerConfiguration { max_pages: 2, ..CheckerConfiguration::default() };
-        let card = store::test_card("1");
-        assert_eq!(checked_pages(&card, &cfg), 1, "длинный документ: только первая страница для наименования");
-        cfg.title.enabled = false;
-        assert_eq!(checked_pages(&card, &cfg), 0);
-        cfg.max_pages = 3;
-        assert_eq!(checked_pages(&card, &cfg), 3);
     }
 
     #[test]

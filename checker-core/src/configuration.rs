@@ -18,10 +18,10 @@ pub struct CheckerConfiguration
     pub report_days: u32,
     /// максимальный период ручной проверки, дней
     pub max_period_days: u32,
-    /// сколько страниц одного документа скачивается одновременно
-    pub download_parallel: usize,
-    /// у документов длиннее пустые страницы не ищутся (`skipped`), наименование проверяется
-    pub max_pages: u32,
+    /// сколько страниц одного документа отрисовывается одновременно при поиске пустых (CPU)
+    pub pages_parallel: usize,
+    /// PDF документа больше (МБ) не скачивается: обе проверки документа - `error`
+    pub max_pdf_mb: u32,
     pub blank_page: BlankPageConfiguration,
     pub title: TitleConfiguration,
     /// подписанты, документы которых проверяются (как `publication.signatories`), пусто - все документы дня
@@ -39,8 +39,8 @@ impl Default for CheckerConfiguration
             run_at: NaiveTime::from_hms_opt(2, 0, 0).expect("корректное время"),
             report_days: 60,
             max_period_days: 31,
-            download_parallel: 4,
-            max_pages: 1000,
+            pages_parallel: 4,
+            max_pdf_mb: 200,
             blank_page: BlankPageConfiguration::default(),
             title: TitleConfiguration::default(),
             signatories: Vec::new(),
@@ -57,7 +57,7 @@ impl CheckerConfiguration
         check(self.retro_days > 0, "checker.retro_days должен быть больше 0");
         check(self.report_days > 0, "checker.report_days должен быть больше 0");
         check(self.max_period_days > 0, "checker.max_period_days должен быть больше 0");
-        check(self.download_parallel > 0, "checker.download_parallel должен быть больше 0");
+        check(self.pages_parallel > 0, "checker.pages_parallel должен быть больше 0");
         self.settings().validate(errors);
         if self.signatories.iter().any(|s| s.id().trim().is_empty())
         {
@@ -74,13 +74,13 @@ impl CheckerConfiguration
     /// Подбираемые параметры проверок
     pub fn settings(&self) -> CheckerSettings
     {
-        CheckerSettings { max_pages: self.max_pages, blank_page: self.blank_page, title: self.title }
+        CheckerSettings { max_pdf_mb: self.max_pdf_mb, blank_page: self.blank_page, title: self.title }
     }
 
     /// Заменяет подбираемые параметры, остальное (расписание, сроки хранения) не меняется
     pub fn with_settings(&self, settings: CheckerSettings) -> Self
     {
-        Self { max_pages: settings.max_pages, blank_page: settings.blank_page, title: settings.title, ..self.clone() }
+        Self { max_pdf_mb: settings.max_pdf_mb, blank_page: settings.blank_page, title: settings.title, ..self.clone() }
     }
 }
 

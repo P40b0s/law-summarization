@@ -255,8 +255,8 @@ pub struct CheckReportResponse
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct CheckerSettings
 {
-    /// у документов длиннее пустые страницы не ищутся (`skipped`), наименование проверяется
-    pub max_pages: u32,
+    /// PDF документа больше (МБ) не скачивается: обе проверки документа - `error`
+    pub max_pdf_mb: u32,
     pub blank_page: BlankPageSettings,
     pub title: TitleSettings,
 }
@@ -325,7 +325,7 @@ impl CheckerSettings
     {
         let mut check = |ok: bool, message: &str| if !ok { errors.push(message.to_owned()) };
         let blank = &self.blank_page;
-        check(self.max_pages > 0, "checker.max_pages должен быть больше 0");
+        check(self.max_pdf_mb > 0, "checker.max_pdf_mb должен быть больше 0");
         check(blank.ink_threshold > 0, "checker.blank_page.ink_threshold должен быть больше 0");
         check((0.0..1.0).contains(&blank.min_ink_ratio), "checker.blank_page.min_ink_ratio должен быть от 0 до 1");
         check(blank.margin_percent < 50, "checker.blank_page.margin_percent должен быть меньше 50");

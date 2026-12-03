@@ -6,14 +6,17 @@ mod requisites;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
+use futures::StreamExt;
 use chrono::{Datelike, Days, NaiveDate};
 pub use database::{DbCommand, PageText, start_database_service};
 pub use shared::Document;
 pub use configuration::CoreConfiguration;
+use ocr_core::OcrEngine;
+pub use ocr_core::PdfDocument;
 use shared::{DateState, DocumentStatus, SseMessage};
 use tokio::sync::oneshot;
-use publication_core::{PortalService, PublicationDocumentCard};
+use publication_core::{PdfDownload, PortalService, PublicationDocumentCard};
 pub use ai_core::{AiService, ChatCompletionRequest, Completion, MessageWithContent, Priority};
 use ai_core::{PAGE_MAX_TOKENS, SUMMARY_MAX_TOKENS};
 use tracing::{error, info, warn};
@@ -24,6 +27,10 @@ use utilites::Date;
 const SUMMARY_PROMPT_TOKENS: usize = 512;
 
 const OCR_PROMPT: &str = "Распознай весь текст с этого изображения дословно, без исправлений и пересказа. Запиши его в markdown формате, используй заголовки, списки и таблицы. Без комментариев, закончи, когда текст на изображении кончится";
+
+/// К запросам с распознанным текстом страниц: Tesseract выдает таблицы, печати, подписи и гербы строками
+/// с обрывками символов, модель должна их пропускать, а не пересказывать или домысливать
+const OCR_TEXT_NOTE: &str = "Текст получен автоматическим распознаванием скана: в нем бывают ошибки распознавания и бессмысленные наборы символов (обрывки таблиц, печатей, подписей, штампов электронной подписи). Пропускай такие фрагменты, не пересказывай и не домысливай их; таблицы излагай по смыслу строк, если он понятен.";
 
 /// Пересказ части документа
 struct Fragment
@@ -48,6 +55,115 @@ struct PendingDocument
     attempts: i32,
 }
 
+/// Распознавание страниц одного документа. Tesseract по PDF: скачивается при первой странице, страницы
+/// распознаются из него параллельно; PDF только в памяти и освобождается вместе с этой структурой.
+/// PDF не получен или больше `ocr.max_pdf_mb` - ошибка документа. Модель - подстраховка только для отдельных
+/// страниц, на которых не справились отрисовка или Tesseract
+struct DocumentPages<'a>
+{
+    service: &'a SummarizationService,
+    card: &'a PublicationDocumentCard,
+    /// модель с приоритетом вызывающего подсервиса
+    ai: AiService,
+    pdf: tokio::sync::OnceCell<PdfDocument>,
+}
+
+impl<'a> DocumentPages<'a>
+{
+    fn new(service: &'a SummarizationService, card: &'a PublicationDocumentCard, ai: AiService) -> Self
+    {
+        Self { service, card, ai, pdf: tokio::sync::OnceCell::new() }
+    }
+
+    /// PDF уже скачан (проверки скачивают его один раз на все проверки документа)
+    fn with_pdf(service: &'a SummarizationService, card: &'a PublicationDocumentCard, ai: AiService, pdf: PdfDocument) -> Self
+    {
+        Self { service, card, ai, pdf: tokio::sync::OnceCell::new_with(Some(pdf)) }
+    }
+
+    /// Текст страницы и его размер в токенах. Результат сохраняется в кэш страниц
+    async fn recognize(&self, page: u32) -> anyhow::Result<(String, usize)>
+    {
+        let pdf = self.pdf.get_or_try_init(|| self.load_pdf()).await?;
+        let (text, tokens) = match self.service.ocr.recognize(pdf, page).await
+        {
+            Ok(text) =>
+            {
+                let tokens = ocr_core::estimate_tokens(&text);
+                (text, tokens)
+            }
+            Err(e) =>
+            {
+                warn!("Документ {}: Tesseract не распознал страницу {}, распознает модель: {:#}", self.card.eo_number, page, e);
+                self.recognize_with_model(page).await?
+            }
+        };
+        // ошибка сохранения в кэш не мешает обработке документа
+        let _ = self.service.save_page(&self.card.eo_number, page, &text, tokens).await
+            .inspect_err(|e| warn!("Не удалось сохранить страницу {} документа {}: {:#}", page, self.card.eo_number, e));
+        Ok((text, tokens))
+    }
+
+    /// PDF документа. Ошибка скачивания или не PDF - повтор через 10 сек, больше лимита - сразу ошибка
+    async fn load_pdf(&self) -> anyhow::Result<PdfDocument>
+    {
+        let eo_number = &self.card.eo_number;
+        let max_mb = self.service.configuration.ocr.max_pdf_mb;
+        let load = || async
+        {
+            match self.service.publication_service.get_pdf(self.card, max_mb.saturating_mul(1024 * 1024)).await?
+            {
+                PdfDownload::Loaded(data) =>
+                {
+                    let size = data.len();
+                    let pdf = PdfDocument::open(data)?;
+                    info!("Документ {}: PDF {} КБ, страниц {}", eo_number, size / 1024, pdf.page_count());
+                    anyhow::Ok(Ok(pdf))
+                }
+                PdfDownload::TooLarge { size } => Ok(Err(anyhow!("PDF документа {} больше {} МБ ({} МБ, ocr.max_pdf_mb)", eo_number, max_mb, size / (1024 * 1024)))),
+            }
+        };
+        match load().await
+        {
+            Ok(result) => result,
+            Err(e) =>
+            {
+                warn!("Документ {}: {:#}, повтор через 10 сек", eo_number, e);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                load().await.with_context(|| format!("Не удалось получить PDF документа {}", eo_number))?
+            }
+        }
+    }
+
+    /// Модель по изображению страницы ~78 dpi, при ошибке повтор через 10 сек
+    async fn recognize_with_model(&self, page: u32) -> anyhow::Result<(String, usize)>
+    {
+        let completion = match self.try_model(page).await
+        {
+            Ok(completion) => completion,
+            Err(e) =>
+            {
+                warn!("Ошибка распознавания страницы {} документа {}, повтор через 10 сек: {:#}", page, self.card.eo_number, e);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.try_model(page).await?
+            }
+        };
+        if completion.truncated
+        {
+            warn!("Страница {} документа {} распознана не полностью: ответ обрезан по лимиту в {} токенов", page, self.card.eo_number, PAGE_MAX_TOKENS);
+        }
+        let tokens = completion.usage.completion_tokens as usize;
+        Ok((completion.content, tokens))
+    }
+
+    async fn try_model(&self, page: u32) -> anyhow::Result<Completion>
+    {
+        let png = self.service.publication_service.get_png(&self.card.id, page).await?;
+        let image = ai_core::png_data_url(&png);
+        self.ai.recognize_image(&image, OCR_PROMPT, Some(0.0)).await
+    }
+}
+
 pub struct SummarizationService
 {
     publication_service: Arc<PortalService>,
@@ -56,6 +172,8 @@ pub struct SummarizationService
     progress: std::sync::Mutex<ProgressState>,
     databse_service: tokio::sync::mpsc::Sender<DbCommand>,
     ai_service: AiService,
+    /// Tesseract, модель - подстраховка (см. [`DocumentPages`])
+    ocr: OcrEngine,
     configuration: Arc<CoreConfiguration>,
     /// внеочередная ретро-проверка (сменились подписанты): цикл обработки просыпается и проверяет `retro_days`
     retro_requested: std::sync::atomic::AtomicBool,
@@ -72,11 +190,13 @@ impl SummarizationService
     {
         let (db_sender, db_receiver) = tokio::sync::mpsc::channel(16);
         start_database_service(db_receiver, &config.storage.database).await?;
+        let ocr = OcrEngine::new(config.ocr.threads())?;
         Ok(Self
         {
             publication_service,
             databse_service: db_sender,
             ai_service,
+            ocr,
             configuration: config,
             events_stream: tokio::sync::broadcast::channel(100).0,
             progress: std::sync::Mutex::new(ProgressState::default()),
@@ -312,13 +432,28 @@ impl SummarizationService
         let mut chunk = String::new();
         let mut chunk_tokens = 0usize;
         let mut chunk_first_page = 1;
-        for page in 1..=card.pages_count
-        {
-            let (text, page_tokens) = match cached.remove(&i64::from(page))
+        // страницы распознаются параллельно по числу потоков Tesseract, порядок сохраняется.
+        // PDF документа скачивается один раз и освобождается вместе с `pages` после документа
+        let pages = DocumentPages::new(self, card, self.ai_service.clone());
+        let parallel = self.ocr.threads();
+        let pages_ref = &pages;
+        let mut recognized = futures::stream::iter(1..=card.pages_count)
+            .map(|page|
             {
-                Some(cached_page) => (cached_page.text, cached_page.tokens as usize),
-                None => self.recognize_page(card, page).await?,
-            };
+                let cached_page = cached.remove(&i64::from(page));
+                async move
+                {
+                    match cached_page
+                    {
+                        Some(cached_page) => Ok((page, cached_page.text, cached_page.tokens as usize)),
+                        None => pages_ref.recognize(page).await.map(|(text, tokens)| (page, text, tokens)),
+                    }
+                }
+            })
+            .buffered(parallel);
+        while let Some(result) = recognized.next().await
+        {
+            let (page, text, page_tokens) = result?;
             if chunk_tokens > 0 && chunk_tokens + page_tokens > budget
             {
                 info!("Document {}: fragment of pages {}-{} ({} tokens) is full, summarizing", card.eo_number, chunk_first_page, page - 1, chunk_tokens);
@@ -337,10 +472,12 @@ impl SummarizationService
                 progress: page as i32,
             });
         }
+        drop(recognized);
+        drop(pages);
         // весь документ поместился в один фрагмент
         if fragments.is_empty()
         {
-            let command = format!("{} Делай на основе следующего текста: {}", requisites::summary_instruction(&card.complex_name), chunk);
+            let command = format!("{} {} Делай на основе следующего текста: {}", requisites::summary_instruction(&card.complex_name), OCR_TEXT_NOTE, chunk);
             let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
             return Ok(requisites::ensure_requisites(&card.complex_name, summary));
         }
@@ -381,9 +518,10 @@ impl SummarizationService
         Ok(requisites::ensure_requisites(&card.complex_name, summary))
     }
 
-    /// Распознанный текст страницы для других подсервисов: из кэша, иначе распознается моделью с приоритетом
-    /// `priority` и сохраняется в кэш (суммаризация документа потом его использует)
-    pub async fn page_text(&self, card: &PublicationDocumentCard, page: u32, priority: Priority, fresh: bool) -> anyhow::Result<String>
+    /// Распознанный текст страницы для других подсервисов, PDF документа уже скачан ими: из кэша, иначе
+    /// распознается (Tesseract, подстраховка страницы - модель с приоритетом `priority`) и сохраняется в кэш
+    /// (суммаризация документа потом его использует)
+    pub async fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, priority: Priority, fresh: bool) -> anyhow::Result<String>
     {
         // fresh - распознать заново (документ могли заменить на портале), новый текст заменяет кэш
         if !fresh
@@ -395,8 +533,7 @@ impl SummarizationService
                 return Ok(cached.text);
             }
         }
-        let ai = self.ai_service.with_priority(priority);
-        Ok(self.recognize_page_with(&ai, card, page).await?.0)
+        Ok(DocumentPages::with_pdf(self, card, self.ai_service.with_priority(priority), pdf.clone()).recognize(page).await?.0)
     }
 
     /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется
@@ -406,42 +543,6 @@ impl SummarizationService
         let image = ai_core::png_data_url(&png);
         let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0)).await?;
         Ok(completion.content)
-    }
-
-    /// Скачивает и распознает страницу, при ошибке повторяет один раз. Результат сохраняется в БД
-    async fn recognize_page(&self, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<(String, usize)>
-    {
-        self.recognize_page_with(&self.ai_service, card, page).await
-    }
-
-    async fn recognize_page_with(&self, ai: &AiService, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<(String, usize)>
-    {
-        let completion = match self.try_recognize_page(ai, card, page).await
-        {
-            Ok(completion) => completion,
-            Err(e) =>
-            {
-                warn!("Ошибка распознавания страницы {} документа {}, повтор через 10 сек: {:#}", page, card.eo_number, e);
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                self.try_recognize_page(ai, card, page).await?
-            }
-        };
-        if completion.truncated
-        {
-            warn!("Страница {} документа {} распознана не полностью: ответ обрезан по лимиту в {} токенов", page, card.eo_number, PAGE_MAX_TOKENS);
-        }
-        let tokens = completion.usage.completion_tokens as usize;
-        // ошибка сохранения в кэш не мешает обработке документа
-        let _ = self.save_page(&card.eo_number, page, &completion.content, tokens).await
-            .inspect_err(|e| warn!("Не удалось сохранить страницу {} документа {}: {:#}", page, card.eo_number, e));
-        Ok((completion.content, tokens))
-    }
-
-    async fn try_recognize_page(&self, ai: &AiService, card: &PublicationDocumentCard, page: u32) -> anyhow::Result<Completion>
-    {
-        let png = self.publication_service.get_png(&card.id, page).await?;
-        let image = ai_core::png_data_url(&png);
-        ai.recognize_image(&image, OCR_PROMPT, Some(0.0)).await
     }
 
     async fn save_page(&self, eo_number: &str, page: u32, text: &str, tokens: usize) -> anyhow::Result<()>
@@ -479,7 +580,7 @@ impl SummarizationService
     {
         let pages = card.pages_count;
         let document = requisites::first_line(&card.complex_name).unwrap_or("документ");
-        let command = format!("Это фрагмент документа \"{}\", страницы {}-{} из {}. Перескажи его содержание подробно, но сжато: сохрани все существенные положения, изменения, сроки и суммы. Без комментариев, только пересказ. Текст фрагмента: {}", document, first_page, last_page, pages, text);
+        let command = format!("Это фрагмент документа \"{}\", страницы {}-{} из {}. Перескажи его содержание подробно, но сжато: сохрани все существенные положения, изменения, сроки и суммы. Без комментариев, только пересказ. {} Текст фрагмента: {}", document, first_page, last_page, pages, OCR_TEXT_NOTE, text);
         let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(Fragment
         {
@@ -731,6 +832,43 @@ use utilites::Date;
     
     
     
+    /// Распознавание страницы Tesseract по PDF с портала; PDF больше лимита - ошибка
+    #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: cargo test -p summarization-core tesseract_page_text -- --ignored"]
+    async fn tesseract_page_text()
+    {
+        crate::logger::init();
+        let portal = Arc::new(PortalService::create_reqwest_service(publication_core::test_configuration()));
+        let card = portal.fetch_document("0001202611240012").await.unwrap();
+        let database = std::env::temp_dir().join(format!("tesseract_page_text_{}.sq3", std::process::id()));
+        let mut config = test_configuration();
+        config.storage.database = database.display().to_string();
+        // модель недоступна: ответ должен прийти от Tesseract
+        config.ai.url = "http://127.0.0.1:9".to_owned();
+        let service = SummarizationService::new(Arc::new(config.clone()), AiService::new(config.ai.clone()), Arc::clone(&portal)).await.unwrap();
+        let pages = DocumentPages::new(&service, &card, service.ai_service.clone());
+        let (text, tokens) = pages.recognize(1).await.unwrap();
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("О признании утратившим силу пункта 34 перечня российских кредитных организаций"), "{words}");
+        assert_eq!(tokens, ocr_core::estimate_tokens(&text));
+        // текст попал в кэш, PDF для кэша не нужен
+        let pdf = pages.pdf.get().unwrap().clone();
+        assert_eq!(service.page_text(&card, &pdf, 1, Priority::Low, false).await.unwrap(), text);
+        // распознавание из готового PDF (как в проверках)
+        assert_eq!(service.page_text(&card, &pdf, 1, Priority::Low, true).await.unwrap(), text);
+
+        // PDF больше лимита - ошибка документа, модель не подключается (сразу, без повтора)
+        config.ocr.max_pdf_mb = 0;
+        config.storage.database = format!("{}_2", database.display());
+        let service = SummarizationService::new(Arc::new(config.clone()), AiService::new(config.ai.clone()), portal).await.unwrap();
+        let start = std::time::Instant::now();
+        let error = format!("{:#}", DocumentPages::new(&service, &card, service.ai_service.clone()).recognize(1).await.unwrap_err());
+        assert!(error.contains("больше 0 МБ") && !error.contains("AI API"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(10), "без повтора: {:?}", start.elapsed());
+        let _ = std::fs::remove_file(&database);
+        let _ = std::fs::remove_file(&config.storage.database);
+    }
+
     #[tokio::test]
     #[ignore = "ходит на pravo.gov.ru и в llama, запуск: cargo test -- --ignored"]
     async fn test_recognition()

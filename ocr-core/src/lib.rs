@@ -1,0 +1,33 @@
+//! Распознавание текста страниц PDF без модели: отрисовка страницы (hayro) и Tesseract.
+//!
+//! - [`PdfDocument`] - PDF документа, страницы в оттенках серого;
+//! - [`Tesseract`] - один экземпляр распознавания (не потокобезопасен);
+//! - [`OcrEngine`] - пул потоков с экземплярами Tesseract для сервиса
+
+mod engine;
+mod orientation;
+mod pdf;
+mod tesseract;
+
+pub use engine::OcrEngine;
+pub use orientation::{Rotation, recognize_upright};
+pub use pdf::{GrayPage, PdfDocument};
+pub use tesseract::{GrayImage, Recognized, Tesseract};
+
+/// Оценка числа токенов текста для модели (Qwen) без запроса к ней: по замеру на страницах портала
+/// 1.84..2.90 символа на токен (в среднем 2.43), берется 1.8 - фрагменты не переполнят контекст
+pub fn estimate_tokens(text: &str) -> usize
+{
+    (text.chars().count() * 5).div_ceil(9)
+}
+
+#[cfg(test)]
+mod tests
+{
+    #[test]
+    fn estimates_tokens()
+    {
+        assert_eq!(super::estimate_tokens(""), 0);
+        assert_eq!(super::estimate_tokens("Постановление"), 8);
+    }
+}

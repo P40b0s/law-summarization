@@ -19,11 +19,11 @@ use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference, TitleModelVe
 use std::fmt::Write;
 use tracing::warn;
 
-use crate::{PageModel, checks::Outcome, configuration::TitleConfiguration};
+use crate::{PageModel, PdfDocument, checks::Outcome, configuration::TitleConfiguration};
 
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 
-pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &TitleConfiguration, fresh: bool) -> Outcome
+pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument, cfg: &TitleConfiguration, fresh: bool) -> Outcome
 {
     // без наименования сравнивать нечего, страница не распознается
     let Some(title) = title(&card.complex_name)
@@ -31,7 +31,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &
     {
         return Outcome::new(CheckKind::Title, CheckStatus::Skipped, Some("У документа нет наименования".to_owned()), None);
     };
-    let raw_page = match model.page_text(card, 1, fresh).await
+    let raw_page = match model.page_text(card, pdf, 1, fresh).await
     {
         Ok(text) => text,
         Err(e) => return Outcome::new(CheckKind::Title, CheckStatus::Error, Some(format!("Не удалось распознать первую страницу: {:#}", e)), None),
@@ -46,7 +46,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &
     let mut raw_page = raw_page;
     if found.similarity < fail_below && !fresh
     {
-        match model.page_text(card, 1, true).await
+        match model.page_text(card, pdf, 1, true).await
         {
             Ok(text) =>
             {
@@ -491,6 +491,13 @@ mod tests
 {
     use super::*;
 
+    /// PDF документа для `run`: моки текст страниц из него не берут
+    fn pdf() -> PdfDocument
+    {
+        static PDF: std::sync::OnceLock<PdfDocument> = std::sync::OnceLock::new();
+        PDF.get_or_init(|| PdfDocument::open(bytes::Bytes::from_static(include_bytes!("../../../ocr-core/tests/fixtures/ccitt_page.pdf"))).unwrap()).clone()
+    }
+
     const DECREE: &str = "Постановление Правительства Российской Федерации от 25.11.2026 № 1576\n \"О внесении изменений в некоторые акты Правительства Российской Федерации\"";
     const ORDER: &str = "Распоряжение Правительства Российской Федерации от 05.11.2026 № 3507-р";
     const TREATY: &str = "Соглашение между Правительством Российской Федерации и Правительством Объединенной Республики Танзании о воздушном сообщении от 19 июня 2024 года\n(вступило в силу 12 мая 2026 года)";
@@ -502,7 +509,7 @@ mod tests
     struct Page(&'static str, Option<&'static str>);
     impl crate::PageModel for Page
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
         {
             Ok(self.0.to_owned())
         }
@@ -516,7 +523,7 @@ mod tests
     struct NoPages;
     impl crate::PageModel for NoPages
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
         {
             panic!("страница не должна распознаваться")
         }
@@ -553,7 +560,7 @@ mod tests
     struct Stale;
     impl crate::PageModel for Stale
     {
-        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, fresh: bool) -> anyhow::Result<String>
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, fresh: bool) -> anyhow::Result<String>
         {
             Ok(if fresh { DECREE_PAGE } else { "| | | |\n| | | |\n| | | |" }.to_owned())
         }
@@ -567,25 +574,25 @@ mod tests
     async fn stale_cached_page_is_recognized_again()
     {
         let cfg = TitleConfiguration::default();
-        let outcome = run(&Stale, &card(DECREE), &cfg, false).await;
+        let outcome = run(&Stale, &card(DECREE), &pdf(), &cfg, false).await;
         assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
         // наименование действительно не на странице: распознается заново и все равно failed
         let wrong = "Постановление Правительства Российской Федерации от 25.11.2026 № 1576\n \"Об утверждении правил ловли рыбы\"";
-        assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &cfg, false).await.status, CheckStatus::Failed);
+        assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &pdf(), &cfg, false).await.status, CheckStatus::Failed);
     }
 
     #[tokio::test]
     async fn statuses()
     {
         let cfg = TitleConfiguration::default();
-        let outcome = run(&Page(DECREE_PAGE, None), &card(DECREE), &cfg, false).await;
+        let outcome = run(&Page(DECREE_PAGE, None), &card(DECREE), &pdf(), &cfg, false).await;
         assert_eq!((outcome.status, outcome.details), (CheckStatus::Passed, Some(CheckDetails::Title { title_similarity: 1.0, differences: vec![], model: None, model_error: None })));
 
         let wrong = "Постановление от 25.11.2026 № 1576\n\"Об утверждении Правил предоставления субсидий из федерального бюджета\"";
-        assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &cfg, false).await.status, CheckStatus::Failed);
+        assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &pdf(), &cfg, false).await.status, CheckStatus::Failed);
 
         // без наименования страница не распознается
-        assert_eq!(run(&NoPages, &card(ORDER), &cfg, false).await.status, CheckStatus::Skipped);
+        assert_eq!(run(&NoPages, &card(ORDER), &pdf(), &cfg, false).await.status, CheckStatus::Skipped);
     }
 
     fn normalize(text: &str) -> Vec<char>
@@ -634,14 +641,14 @@ mod tests
     {
         let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
         // модель видит на изображении то же наименование - ошибка распознавания
-        let outcome = run(&Page(TYPO_PAGE, Some("```json\n{\"match\": true}\n```")), &card(DECREE), &cfg, false).await;
+        let outcome = run(&Page(TYPO_PAGE, Some("```json\n{\"match\": true}\n```")), &card(DECREE), &pdf(), &cfg, false).await;
         assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
         let Some(CheckDetails::Title { model: Some(verdict), differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
         assert!(verdict.matches && !differences.is_empty());
 
         // реальное расхождение
         let answer = r#"{"match": false, "differences": [{"card": "некоторые акты", "page": "отдельные акты"}]}"#;
-        let outcome = run(&Page(TYPO_PAGE, Some(answer)), &card(DECREE), &cfg, false).await;
+        let outcome = run(&Page(TYPO_PAGE, Some(answer)), &card(DECREE), &pdf(), &cfg, false).await;
         assert_eq!(outcome.status, CheckStatus::Failed);
         assert!(outcome.message.as_deref().unwrap().contains("в карточке «некоторые акты», на странице «отдельные акты»"), "{:?}", outcome.message);
 
@@ -649,7 +656,7 @@ mod tests
         let contradictory = r#"{"match": false, "differences": [{"card": "некоторые акты", "page": "Некоторые [ак]ты"}]}"#;
         for page in [Page(TYPO_PAGE, Some("наименования совпадают")), Page(TYPO_PAGE, Some(contradictory)), Page(TYPO_PAGE, None)]
         {
-            let outcome = run(&page, &card(DECREE), &cfg, false).await;
+            let outcome = run(&page, &card(DECREE), &pdf(), &cfg, false).await;
             assert_eq!(outcome.status, CheckStatus::Warning);
             assert!(outcome.message.as_deref().unwrap().contains("Мнение модели не получено"), "{:?}", outcome.message);
             // причина отдельным полем: в клиенте сообщение со списком отличий не показывается
@@ -659,7 +666,7 @@ mod tests
 
         // второе мнение выключено - модель не вызывается
         let cfg = TitleConfiguration { model_second_opinion: false, ..cfg };
-        assert_eq!(run(&Page(TYPO_PAGE, Some("{\"match\": true}")), &card(DECREE), &cfg, false).await.status, CheckStatus::Warning);
+        assert_eq!(run(&Page(TYPO_PAGE, Some("{\"match\": true}")), &card(DECREE), &pdf(), &cfg, false).await.status, CheckStatus::Warning);
     }
 
     #[test]
@@ -709,7 +716,7 @@ mod tests
     {
         let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
         let page = "О внесении изменеиий в некоторые акты Правительства Российской Федерации";
-        let outcome = run(&Page(page, None), &card(DECREE), &cfg, false).await;
+        let outcome = run(&Page(page, None), &card(DECREE), &pdf(), &cfg, false).await;
         assert_eq!(outcome.status, CheckStatus::Warning);
         assert!(outcome.message.as_deref().unwrap().contains("в карточке «внесении измене[н]ий в некоторые», на странице «внесении измене[и]ий в некоторые»"), "{:?}", outcome.message);
         let Some(CheckDetails::Title { differences, .. }) = outcome.details else { panic!() };
@@ -748,7 +755,7 @@ mod tests
         struct Cached(HashMap<String, String>);
         impl crate::PageModel for Cached
         {
-            async fn page_text(&self, card: &PublicationDocumentCard, _: u32, _: bool) -> anyhow::Result<String>
+            async fn page_text(&self, card: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
             {
                 self.0.get(&card.eo_number).cloned().ok_or_else(|| anyhow::anyhow!("первая страница не распознана"))
             }
@@ -774,7 +781,7 @@ mod tests
         {
             let mut card = card(&names[(i + shift) % names.len()]);
             card.eo_number = row.get(0);
-            let outcome = run(&texts, &card, &cfg, false).await;
+            let outcome = run(&texts, &card, &pdf(), &cfg, false).await;
             println!("{} {:?} {:?} {:?}\n  {}", card.eo_number, outcome.status, outcome.message, outcome.details, card.complex_name.lines().next().unwrap_or(""));
         }
     }

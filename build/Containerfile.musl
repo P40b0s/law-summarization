@@ -1,0 +1,33 @@
+# Окружение сборки статического сервера под musl: Rust + статические Tesseract и leptonica.
+# В Alpine musl родной и есть компилятор C++ (musl-gcc из musl-tools Ubuntu умеет только C).
+#   podman build -t law-summarization-musl -f build/Containerfile.musl build
+#   build/musl.sh - сборка сервера в этом окружении
+FROM docker.io/library/rust:1-alpine
+
+RUN apk add --no-cache build-base cmake git pkgconf linux-headers perl file
+
+# leptonica без библиотек форматов изображений: страницы передаются Tesseract сырыми пикселями
+ARG LEPTONICA_VERSION=1.87.0
+RUN git clone --depth 1 --branch ${LEPTONICA_VERSION} https://github.com/DanBloomberg/leptonica.git /tmp/leptonica \
+ && cmake -S /tmp/leptonica -B /tmp/leptonica/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/tesseract \
+      -DBUILD_SHARED_LIBS=OFF -DBUILD_PROG=OFF -DSW_BUILD=OFF \
+      -DENABLE_ZLIB=OFF -DENABLE_PNG=OFF -DENABLE_GIF=OFF -DENABLE_JPEG=OFF -DENABLE_TIFF=OFF \
+      -DENABLE_WEBP=OFF -DENABLE_OPENJPEG=OFF \
+ && cmake --build /tmp/leptonica/build -j"$(nproc)" \
+ && cmake --install /tmp/leptonica/build \
+ && rm -rf /tmp/leptonica
+
+# Tesseract: только библиотека, без утилит обучения, curl, libarchive, графики и OpenMP
+# (страницы распознаются параллельно экземплярами по потокам, OpenMP внутри только мешает)
+ARG TESSERACT_VERSION=5.5.5
+RUN git clone --depth 1 --branch ${TESSERACT_VERSION} https://github.com/tesseract-ocr/tesseract.git /tmp/tesseract \
+ && cmake -S /tmp/tesseract -B /tmp/tesseract/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/tesseract \
+      -DCMAKE_PREFIX_PATH=/opt/tesseract -DBUILD_SHARED_LIBS=OFF -DBUILD_TRAINING_TOOLS=OFF -DBUILD_TESTS=OFF \
+      -DDISABLE_CURL=ON -DDISABLE_ARCHIVE=ON -DDISABLE_TIFF=ON -DGRAPHICS_DISABLED=ON -DOPENMP_BUILD=OFF \
+      -DENABLE_NATIVE=OFF -DINSTALL_CONFIGS=OFF \
+ && cmake --build /tmp/tesseract/build -j"$(nproc)" --target libtesseract \
+ && cp /tmp/tesseract/build/libtesseract.a /opt/tesseract/lib/ \
+ && rm -rf /tmp/tesseract \
+ && ls -la /opt/tesseract/lib
+
+ENV TESSERACT_STATIC_DIR=/opt/tesseract/lib

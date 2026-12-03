@@ -61,24 +61,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      # C-код зависимостей (встроенный SQLite, aws-lc для TLS) собирается musl-gcc
-      - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: musl
-
+      # сборка в Alpine (build/Containerfile.musl): Tesseract на C++, а musl-gcc из Ubuntu умеет только C.
+      # Образ со статическими Tesseract и leptonica собирается заново (~5 мин), релизы редкие
       - name: Build
-        run: cargo build --release --locked -p api --target "$TARGET"
+        run: build/musl.sh
 
       - name: Check static linking
         run: |
-          bin="target/$TARGET/release/api"
+          bin="target/musl/$TARGET/release/api"
           file "$bin"
           if ldd "$bin" 2>&1 | grep -qE "not a dynamic executable|statically linked"; then
             echo "бинарник статический"
@@ -90,7 +80,7 @@ jobs:
         run: |
           dir="law-summarization-server-$VERSION"
           mkdir "$dir"
-          cp "target/$TARGET/release/api" "$dir/law-summarization-server"
+          cp "target/musl/$TARGET/release/api" "$dir/law-summarization-server"
           cp config.toml deploy/law-summarization.service deploy/llama-server.service deploy/nvidia-gpu-exporter.service "$dir/"
           tar czf "$dir-linux-x86_64.tar.gz" "$dir"
 

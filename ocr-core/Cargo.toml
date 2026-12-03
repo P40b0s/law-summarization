@@ -1,0 +1,20 @@
+[package]
+name = "ocr-core"
+version = "0.1.0"
+edition = "2024"
+description = "Распознавание страниц PDF без модели: hayro (отрисовка) и Tesseract (статически под musl или системная библиотека)"
+links = "tesseract"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, default-features = false }
+tracing.workspace = true
+hayro = "0.9"
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[dev-dependencies]
+tokio.workspace = true
+zune-png = "0.5.2"

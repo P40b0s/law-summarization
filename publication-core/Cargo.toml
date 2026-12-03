@@ -12,6 +12,7 @@ utilites.workspace = true
 bytes.workspace = true
 arc-swap = "1.9.1"
 tokio = { workspace = true, features = ["sync"] }
+reqwest = "0.13"
 
 [dev-dependencies]
 tokio.workspace = true
