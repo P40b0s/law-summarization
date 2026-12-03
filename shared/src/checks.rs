@@ -107,6 +107,9 @@ pub enum CheckDetails
         /// второе мнение модели по изображению страницы (только для `warning`, если включено)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<TitleModelVerdict>,
+        /// второе мнение модели запрашивалось, но не получено (ошибка запроса или ответ не разобран)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_error: Option<String>,
     },
 }
 

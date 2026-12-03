@@ -224,12 +224,23 @@ impl ReportStore
             .transpose()
     }
 
-    /// Найденные документы и сколько их страниц будет проверено
-    pub async fn set_documents(&self, id: i64, documents: usize, pages: u64) -> Result<CheckReportInfo>
+    /// Найденные документы, сколько их страниц будет проверено и прогресс по уже проверенным (`processed`,
+    /// `pages_processed` - из них). Прогресс перезаписывается, а не продолжается: при продолжении отчета
+    /// после обновления сервиса или смены параметров (max_pages, подписанты) накопленные счетчики могли
+    /// считаться по-другому. Документы с проблемами пересчитываются по результатам
+    pub async fn set_documents(&self, id: i64, documents: usize, pages: u64, processed: usize, pages_processed: u64) -> Result<CheckReportInfo>
     {
-        let row = sqlx::query(concat!("UPDATE check_reports SET documents = ?, pages = ? WHERE id = ? RETURNING ", report_columns!()))
+        let row = sqlx::query(concat!("UPDATE check_reports SET documents = ?, pages = ?, processed = ?, pages_processed = ?, \
+            problems = (SELECT COUNT(DISTINCT eo_number) FROM check_results WHERE report_id = ? AND status IN (?, ?, ?)) \
+            WHERE id = ? RETURNING ", report_columns!()))
             .bind(documents as i64)
             .bind(pages as i64)
+            .bind(processed as i64)
+            .bind(pages_processed as i64)
+            .bind(id)
+            .bind(CheckStatus::Warning.as_str())
+            .bind(CheckStatus::Failed.as_str())
+            .bind(CheckStatus::Error.as_str())
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -551,7 +562,7 @@ mod tests
         assert!(store.has_scheduled(day).await.unwrap());
         assert_eq!(store.claim(id).await.unwrap().unwrap().status, ReportStatus::Running);
         assert!(store.claim(id).await.unwrap().is_none(), "отчет берется из очереди один раз");
-        store.set_documents(id, 2, 6).await.unwrap();
+        store.set_documents(id, 2, 6, 0, 0).await.unwrap();
         let blank = Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, Some("Пустые страницы: 2".to_owned()),
             Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
         store.save_results(id, &card("1"), &[blank]).await.unwrap();
@@ -641,7 +652,7 @@ mod tests
         let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
         assert!(store.resume(id).await.unwrap().is_none(), "в очереди продолжать нечего");
         store.claim(id).await.unwrap();
-        store.set_documents(id, 3, 9).await.unwrap();
+        store.set_documents(id, 3, 9, 0, 0).await.unwrap();
         store.save_results(id, &card("1"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, None, None)]).await.unwrap();
         assert!(store.resume(id).await.unwrap().is_none(), "выполняемый не продолжается");
         store.interrupt_unfinished().await.unwrap();

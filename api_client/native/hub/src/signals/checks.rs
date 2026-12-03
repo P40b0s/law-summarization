@@ -258,7 +258,12 @@ pub struct CheckResult
     pub model_matches: Option<bool>,
     /// отличия по мнению модели, без квадратных скобок
     pub model_differences: Vec<TitleDifference>,
+    /// второе мнение модели спрашивалось, но не получено: причина
+    pub model_error: Option<String>,
 }
+/// так сервер дописывает в сообщение причину, по которой нет мнения модели
+const MODEL_ERROR: &str = "Мнение модели не получено: ";
+
 impl From<shared::CheckResult> for CheckResult
 {
     fn from(value: shared::CheckResult) -> Self
@@ -266,11 +271,16 @@ impl From<shared::CheckResult> for CheckResult
         let problem = !matches!(value.status, shared::CheckStatus::Passed | shared::CheckStatus::Skipped);
         let mut model_matches = None;
         let mut model_differences = Vec::new();
+        let mut model_error = None;
         let (pages, error_pages, title_similarity, differences) = match value.details
         {
             Some(shared::CheckDetails::BlankPages { blank_pages, error_pages, .. }) => (blank_pages, error_pages, None, Vec::new()),
-            Some(shared::CheckDetails::Title { title_similarity, differences, model }) =>
+            Some(shared::CheckDetails::Title { title_similarity, differences, model, model_error: error }) =>
             {
+                // в результатах до появления model_error причина есть только в тексте сообщения
+                model_error = error.or_else(|| value.message.as_deref()
+                    .and_then(|m| m.split_once(MODEL_ERROR))
+                    .map(|(_, e)| e.to_owned()));
                 if let Some(verdict) = model
                 {
                     model_matches = Some(verdict.matches);
@@ -298,6 +308,7 @@ impl From<shared::CheckResult> for CheckResult
             differences,
             model_matches,
             model_differences,
+            model_error,
         }
     }
 }

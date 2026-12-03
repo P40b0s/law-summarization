@@ -173,6 +173,21 @@ class _ResultRow extends StatelessWidget
   ///второе мнение модели по изображению страницы
   Widget _modelVerdict(CheckResult result, TextStyle base)
   {
+    final error = result.modelError;
+    if (result.modelMatches == null && error != null)
+    {
+      return Padding(
+        padding: const EdgeInsets.only(top: 2, bottom: 2),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(Icons.smart_toy_outlined, size: 20, color: Colors.orange),
+            const SizedBox(width: 4),
+            Expanded(child: Text('Мнение модели не получено: $error', style: base.copyWith(fontStyle: FontStyle.italic))),
+          ],
+        ),
+      );
+    }
     final matches = result.modelMatches == true;
     return Padding(
       padding: const EdgeInsets.only(top: 2, bottom: 2),
@@ -221,8 +236,8 @@ class _ResultRow extends StatelessWidget
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: checkStatusColor(result.status)),
                 ),
                 //отличия наименования показываются отдельно, в сообщении они дублируются
-                if (result.message != null && result.differences.isEmpty && result.modelMatches == null) Text(result.message!, style: base),
-                if (result.modelMatches != null) _modelVerdict(result, base),
+                if (result.message != null && result.differences.isEmpty && result.modelMatches == null && result.modelError == null) Text(result.message!, style: base),
+                if (result.modelMatches != null || result.modelError != null) _modelVerdict(result, base),
                 for (final d in result.differences)
                   Padding(
                     padding: const EdgeInsets.only(top: 2),

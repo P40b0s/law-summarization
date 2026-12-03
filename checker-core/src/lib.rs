@@ -15,6 +15,7 @@ mod store;
 use std::{collections::HashSet, future::Future, sync::{Arc, Mutex}, time::Duration};
 
 use anyhow::Context;
+use futures::StreamExt;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
@@ -131,6 +132,9 @@ pub enum Delete
     /// отчет в очереди или выполняется, сначала его нужно отменить
     Active(ReportStatus),
 }
+
+/// сколько дней периода запрашивается у портала одновременно
+const DAYS_PARALLEL: usize = 4;
 
 pub struct CheckerService<S: DocumentSource, T: PageModel>
 {
@@ -463,17 +467,16 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
         let mut failed_days = Vec::new();
-        for day in job.from.iter_days().take_while(|d| *d <= job.to)
+        // день - ~5 запросов к порталу (по 200 документов), за период в несколько недель по очереди это минуты:
+        // дни запрашиваются по несколько сразу, порядок дней сохраняется
+        let mut days = futures::stream::iter(job.from.iter_days().take_while(|d| *d <= job.to))
+            .map(|day| async move { (day, self.source.documents(day).await) })
+            .buffered(DAYS_PARALLEL);
+        while let Some((day, result)) = days.next().await
         {
-            match self.source.documents(day).await
+            match result
             {
-                Ok(docs) => for doc in docs
-                {
-                    if !documents.iter().any(|d| d.eo_number == doc.eo_number)
-                    {
-                        documents.push(doc);
-                    }
-                },
+                Ok(docs) => documents.extend(docs),
                 Err(e) =>
                 {
                     warn!("Проверка документов: не удалось получить документы за {}: {:#}", day, e);
@@ -481,30 +484,40 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                 }
             }
         }
+        drop(days);
+        // документ может попасть в выдачу нескольких дней
+        let mut seen = HashSet::with_capacity(documents.len());
+        documents.retain(|d| seen.insert(d.eo_number.clone()));
+        drop(seen);
         if documents.is_empty() && !failed_days.is_empty()
         {
             anyhow::bail!("Не удалось получить документы за {}", failed_days.join(", "));
         }
-        // фильтр подписантов проверок (пусто - все документы дня); снимок на весь прогон
-        let filter = self.configuration.load_full();
-        if !filter.signatories.is_empty()
-        {
-            let found = documents.len();
-            documents.retain(|d| filter.accepts(&d.signatory_authority_id, &d.document_type_id));
-            info!("Отчет проверки {}: подписанты проверок - {} из {} документов", job.report_id, documents.len(), found);
-        }
-        // прогресс по страницам, которые действительно проверяются: у документов длиннее max_pages только первая
-        // (наименование). Считается один раз на прогон: смена параметров посреди прогона не сбивает прогресс
-        let check_pages: Vec<u32> = documents.iter().map(|d| checked_pages(d, &filter)).collect();
-        let pages: u64 = check_pages.iter().map(|&p| u64::from(p)).sum();
-        info!("Отчет проверки {}: {} документов ({} страниц) с {} по {}", job.report_id, documents.len(), pages, job.from, job.to);
-        self.publish(self.store.set_documents(job.report_id, documents.len(), pages).await?);
         // продолжение прерванного отчета: проверенные документы уже в результатах
         let checked = self.store.checked_documents(job.report_id).await?;
         if !checked.is_empty()
         {
             info!("Отчет проверки {}: {} документов уже проверено, продолжение", job.report_id, checked.len());
         }
+        // фильтр подписантов проверок (пусто - все документы дня); снимок на весь прогон. Уже проверенные
+        // остаются в отчете, даже если список подписантов сменился: их результаты в отчете и в счетчиках
+        let filter = self.configuration.load_full();
+        if !filter.signatories.is_empty()
+        {
+            let found = documents.len();
+            documents.retain(|d| checked.contains(&d.eo_number) || filter.accepts(&d.signatory_authority_id, &d.document_type_id));
+            info!("Отчет проверки {}: подписанты проверок - {} из {} документов", job.report_id, documents.len(), found);
+        }
+        // прогресс по страницам, которые действительно проверяются: у документов длиннее max_pages только первая
+        // (наименование). Считается один раз на прогон: смена параметров посреди прогона не сбивает прогресс.
+        // Прогресс проверенных пересчитывается так же (до обновления сервиса считались все страницы)
+        let check_pages: Vec<u32> = documents.iter().map(|d| checked_pages(d, &filter)).collect();
+        let pages: u64 = check_pages.iter().map(|&p| u64::from(p)).sum();
+        let (processed, pages_processed) = documents.iter().zip(&check_pages)
+            .filter(|(d, _)| checked.contains(&d.eo_number))
+            .fold((0, 0u64), |(n, p), (_, &pages)| (n + 1, p + u64::from(pages)));
+        info!("Отчет проверки {}: {} документов ({} страниц) с {} по {}", job.report_id, documents.len(), pages, job.from, job.to);
+        self.publish(self.store.set_documents(job.report_id, documents.len(), pages, processed, pages_processed).await?);
         // по расписанию проверяются только новые документы: проверенные в других отчетах за этот день (ручной
         // проверкой и т.п.) копируются. Ручная проверка проверяет все заново - ее запускают и чтобы пересчитать
         // день с новыми параметрами
@@ -798,15 +811,16 @@ mod tests
         // отчет прервался после первого документа, перед этим его отменяли
         let id = service.store.create_report(day, day, ReportTrigger::Manual).await.unwrap().id;
         service.store.claim(id).await.unwrap();
-        service.store.set_documents(id, 2, 6).await.unwrap();
-        service.store.save_results(id, &store::test_card("1"), &[Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Passed, None, None)]).await.unwrap();
+        service.store.set_documents(id, 2, 6, 0, 0).await.unwrap();
+        // до обновления сервиса прогресс считался по-другому: проверенных страниц больше, чем у документа
+        service.store.save_checked(id, &store::test_card("1"), 5000, &[Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Passed, None, None)]).await.unwrap();
         service.store.finish(id, ReportStatus::Cancelled, None).await.unwrap();
         service.cancel.send_replace(id);
 
         assert_eq!(service.resume(id).await.unwrap(), Resume::Queued);
         let report = wait_for(&mut events, |r| r.id == id && r.status != ReportStatus::Queued && r.status != ReportStatus::Running).await;
         assert_eq!(report.status, ReportStatus::Done, "старая отмена не должна останавливать продолженный отчет");
-        assert_eq!((report.documents, report.processed, report.pages, report.pages_processed), (2, 2, 6, 6));
+        assert_eq!((report.documents, report.processed, report.pages, report.pages_processed), (2, 2, 6, 6), "прогресс проверенных пересчитан");
         assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 3, "скачаны страницы только непроверенного документа");
         assert_eq!(service.resume(id).await.unwrap(), Resume::NotResumable(ReportStatus::Done));
         assert_eq!(service.resume(id + 100).await.unwrap(), Resume::NotFound);
@@ -888,7 +902,7 @@ mod tests
             let store = ReportStore::open(&path).await.unwrap();
             let id = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
             store.claim(id).await.unwrap();
-            store.set_documents(id, 2, 6).await.unwrap();
+            store.set_documents(id, 2, 6, 0, 0).await.unwrap();
             store.save_results(id, &store::test_card("1"), &[Outcome::new(shared::CheckKind::BlankPages, shared::CheckStatus::Passed, None, None)]).await.unwrap();
             id
         };

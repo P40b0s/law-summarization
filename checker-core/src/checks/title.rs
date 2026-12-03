@@ -17,6 +17,7 @@ use serde::Deserialize;
 use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference, TitleModelVerdict};
 
 use std::fmt::Write;
+use tracing::warn;
 
 use crate::{PageModel, checks::Outcome, configuration::TitleConfiguration};
 
@@ -36,9 +37,29 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &
         Err(e) => return Outcome::new(CheckKind::Title, CheckStatus::Error, Some(format!("Не удалось распознать первую страницу: {:#}", e)), None),
     };
     let expected = Normalized::new(title);
-    let page = Normalized::new(&raw_page);
+    let mut page = Normalized::new(&raw_page);
     let [fail_below, pass_from] = cfg.warning_similarity;
-    let found = find(&expected.chars, &page.chars, fail_below);
+    let mut found = find(&expected.chars, &page.chars, fail_below);
+    // наименование не найдено в тексте из кэша - распознается заново: в кэше бывает текст, распознанный
+    // суммаризацией сразу после публикации (на портале потом заменили файл) или испорченный ответ модели.
+    // Повторная проверка вручную (без кэша) таких находила на 100%
+    let mut raw_page = raw_page;
+    if found.similarity < fail_below && !fresh
+    {
+        match model.page_text(card, 1, true).await
+        {
+            Ok(text) =>
+            {
+                let again = Normalized::new(&text);
+                let retry = find(&expected.chars, &again.chars, fail_below);
+                warn!("Документ {}: наименование в кэшированном тексте первой страницы совпадает на {:.1}%, после повторного \
+                    распознавания на {:.1}%. Текст из кэша ({} символов): {:?}", card.eo_number, found.similarity * 100.0,
+                    retry.similarity * 100.0, raw_page.chars().count(), raw_page.chars().take(300).collect::<String>());
+                (raw_page, page, found) = (text, again, retry);
+            }
+            Err(e) => warn!("Документ {}: не удалось повторно распознать первую страницу: {:#}", card.eo_number, e),
+        }
+    }
     // отличия ищутся только у похожих наименований, у чужого документа отличается все
     let differences = if found.similarity < 1.0 && found.similarity >= fail_below
     {
@@ -56,7 +77,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &
         Vec::new()
     };
     let similarity = found.similarity;
-    let details = |differences, model| Some(CheckDetails::Title { title_similarity: similarity, differences, model });
+    let details = |differences, model| Some(CheckDetails::Title { title_similarity: similarity, differences, model, model_error: None });
     if similarity >= pass_from
     {
         return Outcome::new(CheckKind::Title, CheckStatus::Passed, None, details(differences, None));
@@ -84,8 +105,11 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, cfg: &
         }
         Err(e) =>
         {
-            let _ = write!(message, ". Мнение модели не получено: {:#}", e);
-            Outcome::new(CheckKind::Title, CheckStatus::Warning, Some(message), details(differences, None))
+            let error = format!("{:#}", e);
+            warn!("Документ {}: мнение модели по наименованию не получено: {}", card.eo_number, error);
+            let _ = write!(message, ". Мнение модели не получено: {}", error);
+            Outcome::new(CheckKind::Title, CheckStatus::Warning, Some(message),
+                Some(CheckDetails::Title { title_similarity: similarity, differences, model: None, model_error: Some(error) }))
         }
     }
 }
@@ -525,12 +549,37 @@ mod tests
         assert_eq!(title(""), None);
     }
 
+    /// в кэше испорченный текст, распознанная заново страница правильная
+    struct Stale;
+    impl crate::PageModel for Stale
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: u32, fresh: bool) -> anyhow::Result<String>
+        {
+            Ok(if fresh { DECREE_PAGE } else { "| | | |\n| | | |\n| | | |" }.to_owned())
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            panic!("модель не должна вызываться")
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_cached_page_is_recognized_again()
+    {
+        let cfg = TitleConfiguration::default();
+        let outcome = run(&Stale, &card(DECREE), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
+        // наименование действительно не на странице: распознается заново и все равно failed
+        let wrong = "Постановление Правительства Российской Федерации от 25.11.2026 № 1576\n \"Об утверждении правил ловли рыбы\"";
+        assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &cfg, false).await.status, CheckStatus::Failed);
+    }
+
     #[tokio::test]
     async fn statuses()
     {
         let cfg = TitleConfiguration::default();
         let outcome = run(&Page(DECREE_PAGE, None), &card(DECREE), &cfg, false).await;
-        assert_eq!((outcome.status, outcome.details), (CheckStatus::Passed, Some(CheckDetails::Title { title_similarity: 1.0, differences: vec![], model: None })));
+        assert_eq!((outcome.status, outcome.details), (CheckStatus::Passed, Some(CheckDetails::Title { title_similarity: 1.0, differences: vec![], model: None, model_error: None })));
 
         let wrong = "Постановление от 25.11.2026 № 1576\n\"Об утверждении Правил предоставления субсидий из федерального бюджета\"";
         assert_eq!(run(&Page(DECREE_PAGE, None), &card(wrong), &cfg, false).await.status, CheckStatus::Failed);
@@ -603,6 +652,9 @@ mod tests
             let outcome = run(&page, &card(DECREE), &cfg, false).await;
             assert_eq!(outcome.status, CheckStatus::Warning);
             assert!(outcome.message.as_deref().unwrap().contains("Мнение модели не получено"), "{:?}", outcome.message);
+            // причина отдельным полем: в клиенте сообщение со списком отличий не показывается
+            let Some(CheckDetails::Title { model: None, model_error: Some(error), .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
+            assert!(!error.is_empty());
         }
 
         // второе мнение выключено - модель не вызывается
