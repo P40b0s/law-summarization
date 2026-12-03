@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ai_core::Priority;
-use checker_core::{PageModel, PdfDocument};
+use checker_core::{PageLayout, PageModel, PdfDocument};
 use publication_core::PublicationDocumentCard;
 use summarization_core::SummarizationService;
 
@@ -20,5 +20,13 @@ impl PageModel for RecognizedPages
     async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str) -> anyhow::Result<String>
     {
         self.0.ask_page(card, page, prompt, Priority::Low).await
+    }
+    async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str) -> anyhow::Result<String>
+    {
+        self.0.ask_image(&png, prompt, Priority::Low).await
+    }
+    async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<PageLayout>
+    {
+        self.0.page_layout(pdf, page).await
     }
 }

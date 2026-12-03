@@ -1,8 +1,10 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
+import 'package:api_client/src/controls/checks/export.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 ///Результаты выбранного отчета по документам
 class ReportView extends StatelessWidget
@@ -75,6 +77,8 @@ class ReportView extends StatelessWidget
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              _copyProblemsButton(context, provider),
+              const SizedBox(width: 8),
               const Text('Только проблемные', style: TextStyle(fontSize: 15)),
               Switch(value: provider.onlyProblems, onChanged: service.setOnlyProblems),
             ],
@@ -90,6 +94,25 @@ class ReportView extends StatelessWidget
       ],
     );
   }
+}
+
+///Проблемные результаты списка (с учетом фильтра) в буфер обмена JSON-массивом: ссылка на документ и место ошибки
+Widget _copyProblemsButton(BuildContext context, ChecksProvider provider)
+{
+  final documents = provider.visibleDocuments;
+  final count = provider.resultsLoaded ? problemsCount(documents) : 0;
+  return IconButton(
+    tooltip: count == 0
+      ? 'Нет ошибок для копирования'
+      : 'Скопировать ошибки ($count) в буфер обмена: ссылка на документ, проверка, место ошибки',
+    icon: const Icon(Icons.copy_all_outlined),
+    onPressed: count == 0 ? null : () async
+    {
+      final errors = context.appServices.errorService;
+      await Clipboard.setData(ClipboardData(text: exportProblems(documents)));
+      errors.spawnError('Скопировано ошибок: $count', severity: ErrorSeverity.success);
+    },
+  );
 }
 
 class _DocumentCard extends StatelessWidget
@@ -145,8 +168,17 @@ class _DocumentCard extends StatelessWidget
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      //полностью: наименование сверяется с отличиями ниже
-                      Text(doc.complexName, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w500)),
+                      //полностью: наименование сверяется с отличиями ниже, отличия выделены прямо в нем
+                      Text.rich(highlightSpans(
+                        doc.complexName,
+                        [
+                          for (final result in doc.results)
+                            for (final d in result.differences)
+                              if (d.cardSpan != null) d.cardSpan!,
+                        ],
+                        TextStyle(fontSize: 17, fontWeight: FontWeight.w500, color: scheme.onSurface),
+                        differenceStyle(),
+                      )),
                       Text('${doc.eoNumber}, страниц: ${doc.pagesCount}', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14)),
                     ],
                   ),
@@ -218,7 +250,7 @@ class _ResultRow extends StatelessWidget
     final service = context.appServices.checksService;
     final scheme = Theme.of(context).colorScheme;
     final base = TextStyle(color: scheme.onSurface, fontSize: 15);
-    final highlight = TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.bold, backgroundColor: Colors.red.withValues(alpha: 0.12));
+    final highlight = differenceStyle();
     final similarity = result.titleSimilarity;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),

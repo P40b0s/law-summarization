@@ -4,7 +4,7 @@
 //! так повернуты все найденные на портале. Детектор по проекциям строк
 //! пробовали - узкие списки и таблицы с вертикальными линиями сетки он принимает за повернутые
 
-use crate::{GrayPage, Recognized, Tesseract};
+use crate::{GrayImage, GrayPage, Recognized, Tesseract};
 
 /// уверенность, ниже которой страница пробуется в других ориентациях. Замер (TODO.md): повернутые страницы
 /// как есть 15..37, обычные таблицы 44..57, текст 80..95. Таблицы лишними проходами не замедляются; если
@@ -67,20 +67,74 @@ impl GrayPage
 /// Текст страницы в правильной ориентации и поворот, который для этого понадобился
 pub fn recognize_upright(tesseract: &mut Tesseract, page: &GrayPage) -> anyhow::Result<(Recognized, Rotation)>
 {
-    let mut best = (tesseract.recognize(&page.image())?, Rotation::None);
-    if best.0.confidence >= LOW_CONFIDENCE
+    upright(page, |image| tesseract.recognize(image), |r| r.confidence)
+}
+
+/// Текст страницы в правильной ориентации с рамками символов - в долях исходной (не повернутой) страницы:
+/// подходят к любому изображению этой страницы, в том числе к картинке портала в другом разрешении
+pub fn layout_upright(tesseract: &mut Tesseract, page: &GrayPage) -> anyhow::Result<PageLayout>
+{
+    let (layout, rotation) = upright(page, |image| tesseract.recognize_layout(image), |l| l.confidence)?;
+    let (w, h) = (page.width as f32, page.height as f32);
+    let symbols = layout.symbols.iter()
+        .map(|s|
+        {
+            let [l, t, r, b] = s.rect.map(|v| v as f32);
+            // углы рамки из повернутого изображения в исходное (непрерывные координаты)
+            let back = |x: f32, y: f32| match rotation
+            {
+                Rotation::None => (x, y),
+                Rotation::Cw90 => (y, h - x),
+                Rotation::Cw180 => (w - x, h - y),
+                Rotation::Cw270 => (w - y, x),
+            };
+            let (x0, y0) = back(l, t);
+            let (x1, y1) = back(r, b);
+            PageSymbol { offset: s.offset, rect: [x0.min(x1) / w, y0.min(y1) / h, x0.max(x1) / w, y0.max(y1) / h] }
+        })
+        .collect();
+    Ok(PageLayout { text: layout.text, symbols, rotation })
+}
+
+/// Страница с рамками символов
+pub struct PageLayout
+{
+    /// слова через пробел, строки через `\n`
+    pub text: String,
+    pub symbols: Vec<PageSymbol>,
+    /// поворот, в котором страница читается (рамки уже в исходной ориентации): фрагмент страницы для показа
+    /// нужно повернуть так же
+    pub rotation: Rotation,
+}
+
+/// Символ страницы: байтовое смещение в [`PageLayout::text`] и рамка в долях страницы (0..1):
+/// левый, верхний, правый, нижний край
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSymbol
+{
+    pub offset: u32,
+    pub rect: [f32; 4],
+}
+
+/// Распознавание в правильной ориентации: как есть, при низкой уверенности - в поворотах
+fn upright<T>(page: &GrayPage, mut recognize: impl FnMut(&GrayImage) -> anyhow::Result<T>, confidence: impl Fn(&T) -> i32)
+    -> anyhow::Result<(T, Rotation)>
+{
+    let mut best = (recognize(&page.image())?, Rotation::None);
+    let original = confidence(&best.0);
+    if original >= LOW_CONFIDENCE
     {
         return Ok(best);
     }
-    let original = best.0.confidence;
     for rotation in [Rotation::Cw90, Rotation::Cw270, Rotation::Cw180]
     {
-        let recognized = tesseract.recognize(&page.rotated(rotation).image())?;
-        if recognized.confidence >= original + ROTATION_GAIN && recognized.confidence > best.0.confidence
+        let recognized = recognize(&page.rotated(rotation).image())?;
+        let value = confidence(&recognized);
+        if value >= original + ROTATION_GAIN && value > confidence(&best.0)
         {
             best = (recognized, rotation);
             // правильная ориентация видна сразу, остальные не нужны
-            if best.0.confidence >= UPRIGHT_CONFIDENCE
+            if value >= UPRIGHT_CONFIDENCE
             {
                 break;
             }
@@ -116,6 +170,43 @@ mod tests
         assert_eq!(rotation, Rotation::Cw90);
         assert!(words(&recognized.text).contains("Основанием для отказа гражданину РФ в приеме к рас- смотрению заявления"), "{}", recognized.text);
         assert!(recognized.confidence >= UPRIGHT_CONFIDENCE, "{}", recognized.confidence);
+    }
+
+    /// рамки символов повернутой страницы - в исходной ориентации: совпадают с рамками неповернутой
+    #[test]
+    fn layout_of_turned_page_maps_back()
+    {
+        let mut tesseract = Tesseract::new().unwrap();
+        let page = fixture("ccitt_page.pdf");
+        let upright = layout_upright(&mut tesseract, &page).unwrap();
+        assert!(!upright.symbols.is_empty());
+        for turn in [Rotation::Cw90, Rotation::Cw270, Rotation::Cw180]
+        {
+            let turned = layout_upright(&mut tesseract, &page.rotated(turn)).unwrap();
+            assert_eq!(turned.text, upright.text, "{turn:?}");
+            // рамки - в долях повернутой страницы, ее ширина и высота при 90/270 меняются местами;
+            // в долях исходной: поворачиваем обратно сами и сравниваем
+            let (w, h) = (page.width as f32, page.height as f32);
+            for (a, b) in upright.symbols.iter().zip(&turned.symbols)
+            {
+                let [l, t, r, bottom] = b.rect;
+                // доли повернутого изображения -> доли исходного
+                let back = |x: f32, y: f32| match turn
+                {
+                    Rotation::Cw90 => (y, 1.0 - x),
+                    Rotation::Cw270 => (1.0 - y, x),
+                    _ => (1.0 - x, 1.0 - y),
+                };
+                let (x0, y0) = back(l, t);
+                let (x1, y1) = back(r, bottom);
+                let rect = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+                for i in 0..4
+                {
+                    let tolerance = 3.0 / if i % 2 == 0 { w } else { h };
+                    assert!((rect[i] - a.rect[i]).abs() <= tolerance, "{turn:?}: {:?} против {:?}", rect, a.rect);
+                }
+            }
+        }
     }
 
     /// обычная страница, искусственно повернутая (скан боком или вверх ногами), возвращается в исходную ориентацию

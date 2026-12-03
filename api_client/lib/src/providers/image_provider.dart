@@ -18,6 +18,15 @@ class ImageProvider extends ChangeNotifier
   Uint8List? get currentImage => _currentImage;
   Key get imageKey => _imageKey;
   HashMap<int, Uint8List> _pages = HashMap();
+  ///рамки поверх страниц (номер страницы -> рамки в долях страницы): места отличий, найденных проверкой
+  Map<int, List<Rect>> _marks = const {};
+  List<Rect> get currentMarks => _marks[_currentPage] ?? const [];
+  ///Рамки открытого документа, заменяют прежние
+  void setMarks(Map<int, List<Rect>> marks)
+  {
+    _marks = marks;
+    notifyListeners();
+  }
   ImageProvider();
   void _genKey(int pageNumber)
   {
@@ -34,6 +43,7 @@ class ImageProvider extends ChangeNotifier
   void noDocument()
   {
     _docId = "";
+    _marks = const {};
     _currentPage = 0;
     _maxPage = 0;
     _currentImage = null;

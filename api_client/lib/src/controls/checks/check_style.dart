@@ -47,6 +47,15 @@ String checkLabel(CheckKind kind) => switch (kind)
   CheckKind.title => 'Наименование',
 };
 
+String checkStatusLabel(CheckStatus status) => switch (status)
+{
+  CheckStatus.passed => 'пройдена',
+  CheckStatus.warning => 'сомнительно',
+  CheckStatus.failed => 'ошибка в документе',
+  CheckStatus.error => 'не удалось проверить',
+  CheckStatus.skipped => 'пропущена',
+};
+
 Widget reportStatusIcon(CheckReport report)
 {
   return switch (report.status)
@@ -120,6 +129,28 @@ TextSpan highlightDifference(String text, TextStyle base, TextStyle highlight)
     rest = rest.substring(close + 1);
   }
   return TextSpan(style: base, children: spans);
+}
+
+///Стиль отличия наименования: в списке отличий и в наименовании карточки
+TextStyle differenceStyle() => TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.bold, backgroundColor: Colors.red.withValues(alpha: 0.12));
+
+///Текст с выделенными диапазонами (`start`/`end` - индексы строки Dart). Пустой диапазон - рамка на месте,
+///где на странице лишние символы. Пересекающиеся и выходящие за текст диапазоны пропускаются
+TextSpan highlightSpans(String text, Iterable<CardSpan> spans, TextStyle base, TextStyle highlight)
+{
+  final sorted = spans.where((s) => s.start <= s.end && s.end <= text.length).toList()
+    ..sort((a, b) => a.start.compareTo(b.start));
+  final children = <InlineSpan>[];
+  var pos = 0;
+  for (final span in sorted)
+  {
+    if (span.start < pos) continue;
+    if (span.start > pos) children.add(TextSpan(text: text.substring(pos, span.start)));
+    children.add(span.start == span.end ? _missing(highlight, base) : TextSpan(text: text.substring(span.start, span.end), style: highlight));
+    pos = span.end;
+  }
+  if (pos < text.length) children.add(TextSpan(text: text.substring(pos)));
+  return TextSpan(style: base, children: children);
 }
 
 ///Пустые скобки: в этом месте символов нет (на странице пропущено то, что есть в карточке, или наоборот).

@@ -1,4 +1,6 @@
 
+import 'dart:typed_data';
+
 import 'package:api_client/src/services.dart';
 import 'package:api_client/src/services/image_viewer_service.dart';
 import 'package:flutter/gestures.dart';
@@ -14,23 +16,144 @@ class ImageViewer extends StatefulWidget
 }
 
 
-class _ImageViewerState extends State<ImageViewer> 
+///Лупа: пока зажата правая кнопка мыши, под курсором полоса во всю ширину с увеличенным сканом,
+///колесо при зажатой кнопке меняет увеличение, отпустил - полоса пропала
+const _lensZoomMin = 1.5;
+const _lensZoomMax = 4.0;
+const _lensZoomStep = 0.25;
+///высота полосы от высоты области просмотра: при x2 это 4-5 строк текста обычного документа
+const _lensHeight = 0.2;
+
+class _ImageViewerState extends State<ImageViewer>
 {
   ImageViewerService get _service => widget.service ?? context.appServices.imageViewerService;
-  @override
-  void initState() 
+  ///где курсор, пока зажата правая кнопка (координаты области просмотра); `null` - лупы нет
+  Offset? _lens;
+  ///увеличение лупы, между нажатиями сохраняется
+  double _lensZoom = 2;
+
+  void _onPointerDown(PointerDownEvent event)
   {
-    super.initState();
+    if (event.kind == PointerDeviceKind.mouse && event.buttons & kSecondaryMouseButton != 0)
+    {
+      setState(() => _lens = event.localPosition);
+    }
   }
 
-  // @override
-  // Future<void> dispose() async
-  // {
-  //   await _rustSubscription.cancel();
-  //   super.dispose();
-  // }
+  void _onPointerMove(PointerMoveEvent event)
+  {
+    if (_lens != null) setState(() => _lens = event.localPosition);
+  }
 
-  Widget _image()
+  void _hideLens(PointerEvent _)
+  {
+    if (_lens != null) setState(() => _lens = null);
+  }
+
+  ///колесо: с лупой - ее увеличение, без лупы - листание страниц
+  void _onPointerSignal(PointerSignalEvent event)
+  {
+    if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+    final up = event.scrollDelta.dy < 0;
+    if (_lens != null)
+    {
+      setState(() => _lensZoom = (_lensZoom + (up ? _lensZoomStep : -_lensZoomStep)).clamp(_lensZoomMin, _lensZoomMax));
+    }
+    else if (up)
+    {
+      _service.previousPage();
+    }
+    else
+    {
+      _service.nextPage();
+    }
+  }
+
+  ///Страница с рамками отличий поверх (они же видны и в лупе - она показывает этот же виджет)
+  Widget _page(Key? key)
+  {
+    final provider = _service.provider;
+    final marks = provider.currentMarks;
+    final image = _image(key);
+    final size = marks.isEmpty ? null : pngSize(provider.currentImage!);
+    if (size == null) return image;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        image,
+        IgnorePointer(child: CustomPaint(painter: _MarksPainter(marks, size))),
+      ],
+    );
+  }
+
+  Widget _image(Key? key)
+  {
+    return Image.memory(
+      key: key,
+      _service.provider.currentImage!,
+      fit: BoxFit.contain,
+      errorBuilder: (context, error, stackTrace) 
+      {
+        return Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.error, size: 50, color: Colors.red),
+              const SizedBox(height: 10),
+              const Text('Не удалось загрузить изображение'),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  ///Полоса лупы: то же изображение, увеличенное вокруг курсора, обрезанное по полосе
+  Widget _lensStrip(Size viewport, Offset at)
+  {
+    final height = (viewport.height * _lensHeight).clamp(80.0, viewport.height);
+    final top = (at.dy - height / 2).clamp(0.0, viewport.height - height);
+    final scheme = Theme.of(context).colorScheme;
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: top,
+      height: height,
+      child: IgnorePointer(
+        //тень - под полосой (поверх она затемняет скан), рамка - поверх
+        child: DecoratedBox(
+          decoration: const BoxDecoration(color: Colors.white, boxShadow: [BoxShadow(color: Colors.black26, blurRadius: 8)]),
+          child: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(border: Border.all(color: scheme.primary, width: 2)),
+            child: ClipRect(
+              child: OverflowBox(
+                alignment: Alignment.topLeft,
+                minWidth: viewport.width,
+                maxWidth: viewport.width,
+                minHeight: viewport.height,
+                maxHeight: viewport.height,
+                child: Transform.translate(
+                  offset: Offset(0, -top),
+                  //точка под курсором остается на месте, вокруг нее - увеличение
+                  child: Transform(
+                    transform: Matrix4.identity()
+                      ..translateByDouble(at.dx, at.dy, 0, 1)
+                      ..scaleByDouble(_lensZoom, _lensZoom, 1, 1)
+                      ..translateByDouble(-at.dx, -at.dy, 0, 1),
+                    //те же байты: декодированное изображение берется из кэша, повторного декодирования нет
+                    child: _page(null),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _imageArea()
   {
     if (_service.provider.isPageLoading || _service.provider.currentImage == null) 
     {
@@ -54,39 +177,24 @@ class _ImageViewerState extends State<ImageViewer>
         );
       },
       child: Listener(
-          onPointerSignal: (pointerSignal) 
+        onPointerSignal: _onPointerSignal,
+        onPointerDown: _onPointerDown,
+        onPointerMove: _onPointerMove,
+        onPointerUp: _hideLens,
+        onPointerCancel: _hideLens,
+        child: LayoutBuilder(
+          builder: (context, constraints)
           {
-            if (pointerSignal is PointerScrollEvent) 
-            {
-              if (pointerSignal.scrollDelta.dy < 0) 
-              {
-                _service.previousPage();
-              } 
-              else if (pointerSignal.scrollDelta.dy > 0) 
-              {
-                _service.nextPage();
-              }
-            }
+            final lens = _lens;
+            return Stack(
+              children: [
+                Positioned.fill(child: _page(_service.provider.imageKey)),
+                if (lens != null) _lensStrip(constraints.biggest, lens),
+              ],
+            );
           },
-          child: Image.memory(
-                key: _service.provider.imageKey,
-                _service.provider.currentImage!,
-                fit: BoxFit.contain,
-                errorBuilder: (context, error, stackTrace) 
-                {
-                  return Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Icon(Icons.error, size: 50, color: Colors.red),
-                        const SizedBox(height: 10),
-                        const Text('Не удалось загрузить изображение'),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
+        ),
+      ),
     );
   }
 
@@ -156,7 +264,7 @@ class _ImageViewerState extends State<ImageViewer>
                 flex: 10,
                 child: Container(
                   padding: EdgeInsets.all(1),
-                  child: _image(),
+                  child: _imageArea(),
                 ),
               ),
               
@@ -202,6 +310,14 @@ class _ImageViewerState extends State<ImageViewer>
                       ),
                       ),
                       
+                      const Padding(
+                        padding: EdgeInsets.all(5.0),
+                        child: Tooltip(
+                          message: 'Лупа: зажмите правую кнопку мыши на странице и ведите по строкам, колесо - увеличение (1,5-4 раза)',
+                          child: Icon(Icons.search, size: 28),
+                        ),
+                      ),
+
                       // Кнопка "Следующая"
                       Padding(
                       padding: EdgeInsets.all(5.0),
@@ -230,4 +346,53 @@ class _ImageViewerState extends State<ImageViewer>
         }
       );
   }
+}
+///Размер изображения PNG из заголовка IHDR (без декодирования), не PNG - `null`
+Size? pngSize(Uint8List png)
+{
+  const signature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+  if (png.length < 24) return null;
+  for (var i = 0; i < signature.length; i++)
+  {
+    if (png[i] != signature[i]) return null;
+  }
+  final header = ByteData.sublistView(png, 16, 24);
+  final width = header.getUint32(0);
+  final height = header.getUint32(4);
+  return width == 0 || height == 0 ? null : Size(width.toDouble(), height.toDouble());
+}
+
+///Рамки отличий поверх страницы: доли страницы -> место изображения, вписанного в область (`BoxFit.contain`)
+class _MarksPainter extends CustomPainter
+{
+  final List<Rect> marks;
+  final Size imageSize;
+  _MarksPainter(this.marks, this.imageSize);
+
+  @override
+  void paint(Canvas canvas, Size size)
+  {
+    final fitted = applyBoxFit(BoxFit.contain, imageSize, size).destination;
+    final page = Alignment.center.inscribe(fitted, Offset.zero & size);
+    final fill = Paint()..color = Colors.red.withValues(alpha: 0.18);
+    final stroke = Paint()
+      ..color = Colors.red.shade700
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    for (final m in marks)
+    {
+      //чуть шире символов: рамка не закрывает буквы
+      final rect = Rect.fromLTRB(
+        page.left + m.left * page.width,
+        page.top + m.top * page.height,
+        page.left + m.right * page.width,
+        page.top + m.bottom * page.height,
+      ).inflate(2);
+      canvas.drawRect(rect, fill);
+      canvas.drawRect(rect, stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_MarksPainter old) => !identical(old.marks, marks) || old.imageSize != imageSize;
 }

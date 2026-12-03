@@ -5,10 +5,10 @@ use serde::Deserialize;
 use ai_core::AiConfiguration;
 use checker_core::CheckerConfiguration;
 use publication_core::PublicationConfiguration;
-use summarization_core::{CoreConfiguration, configuration::{OcrConfiguration, ProcessingConfiguration, StorageConfiguration}};
+use summarization_core::{CoreConfiguration, configuration::{OcrConfiguration, ProcessingConfiguration, PromptsConfiguration, StorageConfiguration}};
 
-/// config.toml сервера. `[ai]` и `[publication]` - общие сервисы, `[processing]`, `[storage]` и `[ocr]` - суммаризация
-/// (`[ocr]` - распознавание страниц и для проверок),
+/// config.toml сервера. `[ai]` и `[publication]` - общие сервисы, `[processing]`, `[storage]`, `[ocr]` и `[prompts]` -
+/// суммаризация (`[ocr]` - распознавание страниц и для проверок),
 /// `[checker]` - проверки документов (отчеты хранятся в той же базе `storage.database`)
 #[derive(Deserialize)]
 pub struct Configuration
@@ -23,6 +23,8 @@ pub struct Configuration
     pub storage: StorageConfiguration,
     #[serde(default)]
     pub ocr: OcrConfiguration,
+    #[serde(default)]
+    pub prompts: PromptsConfiguration,
     #[serde(default)]
     pub checker: CheckerConfiguration,
     #[serde(default)]
@@ -121,6 +123,7 @@ impl Configuration
             processing: self.processing.clone(),
             storage: self.storage.clone(),
             ocr: self.ocr.clone(),
+            prompts: self.prompts.clone(),
         }
     }
 }

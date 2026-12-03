@@ -23,14 +23,9 @@ use tracing::{error, info, warn};
 use utilites::Date;
 
 
-/// запас под текст инструкции в запросе на краткое содержание
-const SUMMARY_PROMPT_TOKENS: usize = 512;
-
-const OCR_PROMPT: &str = "Распознай весь текст с этого изображения дословно, без исправлений и пересказа. Запиши его в markdown формате, используй заголовки, списки и таблицы. Без комментариев, закончи, когда текст на изображении кончится";
-
-/// К запросам с распознанным текстом страниц: Tesseract выдает таблицы, печати, подписи и гербы строками
-/// с обрывками символов, модель должна их пропускать, а не пересказывать или домысливать
-const OCR_TEXT_NOTE: &str = "Текст получен автоматическим распознаванием скана: в нем бывают ошибки распознавания и бессмысленные наборы символов (обрывки таблиц, печатей, подписей, штампов электронной подписи). Пропускай такие фрагменты, не пересказывай и не домысливай их; таблицы излагай по смыслу строк, если он понятен.";
+/// запас под реквизиты и наименование документа в инструкции краткого содержания (сами промпты из
+/// `[prompts]` считаются по длине)
+const REQUISITES_PROMPT_TOKENS: usize = 384;
 
 /// Пересказ части документа
 struct Fragment
@@ -160,7 +155,7 @@ impl<'a> DocumentPages<'a>
     {
         let png = self.service.publication_service.get_png(&self.card.id, page).await?;
         let image = ai_core::png_data_url(&png);
-        self.ai.recognize_image(&image, OCR_PROMPT, Some(0.0)).await
+        self.ai.recognize_image(&image, &self.service.configuration.prompts.ocr, Some(0.0)).await
     }
 }
 
@@ -401,7 +396,13 @@ impl SummarizationService
     {
         let context_size = self.ai_service.context_size().await?;
         // 10% запаса на разметку чата и неточность подсчета, плюс место под инструкцию и ответ
-        let context_limit = (context_size / 10 * 9).saturating_sub(SUMMARY_PROMPT_TOKENS + SUMMARY_MAX_TOKENS as usize);
+        let prompts = &self.configuration.prompts;
+        let prompt_tokens = [&prompts.summary, &prompts.style, &prompts.ocr_note, &prompts.from_fragments]
+            .into_iter()
+            .chain([&prompts.fragment, &prompts.combine].into_iter().max_by_key(|p| p.len()))
+            .map(|p| ocr_core::estimate_tokens(p))
+            .sum::<usize>() + REQUISITES_PROMPT_TOKENS;
+        let context_limit = (context_size / 10 * 9).saturating_sub(prompt_tokens + SUMMARY_MAX_TOKENS as usize);
         let budget = context_limit.min(self.configuration.ai.fragment_tokens);
         // фрагмент должен вмещать хотя бы две страницы или два пересказа (каждый не больше лимита ответа),
         // иначе объединение пересказов не будет сокращать их количество
@@ -477,7 +478,8 @@ impl SummarizationService
         // весь документ поместился в один фрагмент
         if fragments.is_empty()
         {
-            let command = format!("{} {} Делай на основе следующего текста: {}", requisites::summary_instruction(&card.complex_name), OCR_TEXT_NOTE, chunk);
+            let prompts = &self.configuration.prompts;
+            let command = format!("{} {} {} Делай на основе следующего текста: {}", requisites::summary_instruction(&prompts.summary, &card.complex_name), prompts.style, prompts.ocr_note, chunk);
             let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
             return Ok(requisites::ensure_requisites(&card.complex_name, summary));
         }
@@ -513,7 +515,8 @@ impl SummarizationService
             }
         }
         let parts = fragments.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join("\n\n");
-        let command = format!("{} Ниже приведены пересказы последовательных частей одного документа, сделай итоговое краткое содержание всего документа на их основе: {}", requisites::summary_instruction(&card.complex_name), parts);
+        let prompts = &self.configuration.prompts;
+        let command = format!("{} {} {} Пересказы: {}", requisites::summary_instruction(&prompts.summary, &card.complex_name), prompts.style, prompts.from_fragments, parts);
         let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(requisites::ensure_requisites(&card.complex_name, summary))
     }
@@ -536,11 +539,26 @@ impl SummarizationService
         Ok(DocumentPages::with_pdf(self, card, self.ai_service.with_priority(priority), pdf.clone()).recognize(page).await?.0)
     }
 
+    /// Текст страницы с рамками символов (Tesseract, без кэша и без подстраховки моделью) - для подсветки
+    /// отличий на изображении
+    pub async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<ocr_core::PageLayout>
+    {
+        self.ocr.layout(pdf, page).await
+    }
+
     /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется
     pub async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str, priority: Priority) -> anyhow::Result<String>
     {
         let png = self.publication_service.get_png(&card.id, page).await?;
         let image = ai_core::png_data_url(&png);
+        let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0)).await?;
+        Ok(completion.content)
+    }
+
+    /// Вопрос модели по изображению `png` (фрагмент страницы) для других подсервисов, ответ не кэшируется
+    pub async fn ask_image(&self, png: &[u8], prompt: &str, priority: Priority) -> anyhow::Result<String>
+    {
+        let image = ai_core::png_data_url(png);
         let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0)).await?;
         Ok(completion.content)
     }
@@ -580,7 +598,8 @@ impl SummarizationService
     {
         let pages = card.pages_count;
         let document = requisites::first_line(&card.complex_name).unwrap_or("документ");
-        let command = format!("Это фрагмент документа \"{}\", страницы {}-{} из {}. Перескажи его содержание подробно, но сжато: сохрани все существенные положения, изменения, сроки и суммы. Без комментариев, только пересказ. {} Текст фрагмента: {}", document, first_page, last_page, pages, OCR_TEXT_NOTE, text);
+        let prompts = &self.configuration.prompts;
+        let command = format!("{} {} {} Текст фрагмента: {}", prompts.fragment(document, first_page, last_page, pages), prompts.style, prompts.ocr_note, text);
         let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(Fragment
         {
@@ -592,7 +611,8 @@ impl SummarizationService
     /// Объединяет несколько пересказов последовательных фрагментов в один
     async fn combine_fragments(&self, fragments: &str) -> anyhow::Result<Fragment>
     {
-        let command = format!("Ниже пересказы последовательных частей одного документа. Объедини их в один связный пересказ, сохрани вид документа, номер и дату если они есть, все существенные положения, изменения, сроки и суммы. Без комментариев, только пересказ. Пересказы: {}", fragments);
+        let prompts = &self.configuration.prompts;
+        let command = format!("{} {} Пересказы: {}", prompts.combine, prompts.style, fragments);
         let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(Fragment
         {

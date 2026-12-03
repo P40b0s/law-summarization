@@ -17,9 +17,9 @@ use serde::Deserialize;
 use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference, TitleModelVerdict};
 
 use std::fmt::Write;
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::{PageModel, PdfDocument, checks::Outcome, configuration::TitleConfiguration};
+use crate::{PageLayout, PageModel, PdfDocument, checks::Outcome, configuration::TitleConfiguration};
 
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 
@@ -60,22 +60,54 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
             Err(e) => warn!("Документ {}: не удалось повторно распознать первую страницу: {:#}", card.eo_number, e),
         }
     }
+    // результат смотрит оператор: рамки символов для подсветки отличий, и заодно - текст по колонкам
+    let rects = if found.similarity < pass_from
+    {
+        match page_layout(model, card, pdf).await
+        {
+            Some(layout) => match by_columns(&layout, &expected, fail_below).filter(|(_, _, f)| f.similarity > found.similarity)
+            {
+                // штамп рядом с наименованием: текст по колонкам, наименование без вклеенного штампа
+                Some((ordered, normalized, better)) =>
+                {
+                    info!("Документ {}: наименование по колонкам совпадает на {:.1}% вместо {:.1}%", card.eo_number,
+                        better.similarity * 100.0, found.similarity * 100.0);
+                    raw_page = ordered.text.clone();
+                    page = normalized;
+                    found = better;
+                    Some(PageRects { offsets: page.offsets.clone(), layout: ordered })
+                }
+                None => page_rects(card, layout, &page),
+            },
+            None => None,
+        }
+    }
+    else
+    {
+        None
+    };
     // отличия ищутся только у похожих наименований, у чужого документа отличается все
-    let differences = if found.similarity < 1.0 && found.similarity >= fail_below
+    let found_differences = if found.similarity < 1.0 && found.similarity >= fail_below
     {
         differences(&expected.chars, &page.chars[found.start..found.end])
-            .into_iter()
-            .map(|d| TitleDifference
-            {
-                card: expected.fragment(title, d.pattern),
-                page: page.fragment(&raw_page, (d.text.0 + found.start, d.text.1 + found.start)),
-            })
-            .collect()
     }
     else
     {
         Vec::new()
     };
+    let differences = found_differences.into_iter()
+        .map(|d|
+        {
+            let on_page = (d.text.0 + found.start, d.text.1 + found.start);
+            TitleDifference
+            {
+                card: expected.fragment(title, d.pattern),
+                page: page.fragment(&raw_page, on_page),
+                card_span: card_span(&card.complex_name, title, expected.span(title, d.pattern)),
+                page_rects: rects.as_ref().map(|r| r.rects(on_page)).unwrap_or_default(),
+            }
+        })
+        .collect::<Vec<_>>();
     let similarity = found.similarity;
     let details = |differences, model| Some(CheckDetails::Title { title_similarity: similarity, differences, model, model_error: None });
     if similarity >= pass_from
@@ -90,7 +122,9 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
         let status = if similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
         return Outcome::new(CheckKind::Title, status, Some(message), details(differences, None));
     }
-    match model_verdict(model, card, title, &differences).await
+    // блок наименования на странице - модели показывается он, крупно, а не вся страница
+    let region = rects.as_ref().and_then(|r| r.region((found.start, found.end)).map(|rect| (rect, r.layout.rotation)));
+    match model_verdict(model, card, pdf, region, title, &differences).await
     {
         Ok(verdict) if verdict.matches =>
         {
@@ -126,18 +160,65 @@ fn write_differences(message: &mut String, differences: &[TitleDifference])
     }
 }
 
-/// Второе мнение модели: наименование из карточки против изображения первой страницы
-async fn model_verdict<T: PageModel>(model: &T, card: &PublicationDocumentCard, title: &str, differences: &[TitleDifference]) -> anyhow::Result<TitleModelVerdict>
+/// разрешение фрагмента с наименованием для модели: строка заголовка ~50 пикселей, токенов изображения
+/// примерно как у всей страницы портала (640x905), а буквы в 2.5 раза крупнее
+const VERDICT_DPI: u32 = 200;
+/// поля вокруг наименования во фрагменте (доли страницы): по бокам и сверху-снизу (~строка)
+const VERDICT_MARGIN: [f32; 2] = [0.03, 0.025];
+
+/// Второе мнение модели: наименование из карточки против изображения. Есть место наименования на странице
+/// (`region`: рамка в долях страницы и поворот скана) - модели показывается фрагмент с ним из PDF,
+/// иначе вся первая страница портала
+async fn model_verdict<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument, region: Option<([f32; 4], ocr_core::Rotation)>,
+    title: &str, differences: &[TitleDifference]) -> anyhow::Result<TitleModelVerdict>
 {
-    let answer = model.ask_page(card, 1, &verdict_prompt(title, differences)).await?;
+    if let Some((rect, rotation)) = region
+    {
+        match title_image(pdf, rect, rotation).await
+        {
+            Ok(png) =>
+            {
+                let answer = model.ask_image(card, png, &verdict_prompt(VerdictImage::TitleFragment, title, differences)).await?;
+                return parse_verdict(&answer, title);
+            }
+            Err(e) => warn!("Документ {}: фрагмент с наименованием не получен, модели - вся страница: {:#}", card.eo_number, e),
+        }
+    }
+    let answer = model.ask_page(card, 1, &verdict_prompt(VerdictImage::Page, title, differences)).await?;
     parse_verdict(&answer, title)
 }
 
-fn verdict_prompt(title: &str, differences: &[TitleDifference]) -> String
+/// Фрагмент первой страницы с наименованием в PNG: отрисовка PDF в `VERDICT_DPI`, поля, поворот как при распознавании
+async fn title_image(pdf: &PdfDocument, rect: [f32; 4], rotation: ocr_core::Rotation) -> anyhow::Result<Vec<u8>>
 {
-    let mut prompt = format!("На изображении первая страница правового акта. Наименование документа в карточке:\n«{}»\n\n\
+    let pdf = pdf.clone();
+    let [mx, my] = VERDICT_MARGIN;
+    tokio::task::spawn_blocking(move ||
+    {
+        let page = pdf.render_gray(1, VERDICT_DPI)?;
+        page.crop([rect[0] - mx, rect[1] - my, rect[2] + mx, rect[3] + my])?.rotated(rotation).to_png()
+    })
+    .await?
+}
+
+/// что показано модели
+#[derive(Clone, Copy)]
+enum VerdictImage
+{
+    Page,
+    TitleFragment,
+}
+
+fn verdict_prompt(image: VerdictImage, title: &str, differences: &[TitleDifference]) -> String
+{
+    let what = match image
+    {
+        VerdictImage::Page => "первая страница правового акта",
+        VerdictImage::TitleFragment => "фрагмент первой страницы правового акта с его наименованием",
+    };
+    let mut prompt = format!("На изображении {}. Наименование документа в карточке:\n«{}»\n\n\
         Автоматическое сравнение с распознанным текстом этой страницы нашло отличия (отличие в квадратных скобках, \
-        пустые скобки - символов нет):\n", title);
+        пустые скобки - символов нет):\n", what, title);
     for d in differences
     {
         let _ = writeln!(prompt, "- в карточке «{}», в распознанном тексте «{}»", d.card, d.page);
@@ -238,7 +319,7 @@ fn shorten(card: &str, page: &str) -> Option<TitleDifference>
         if end < words.len() { fragment.push_str(" …"); }
         fragment
     };
-    Some(TitleDifference { card: cut(&card_words), page: cut(&page_words) })
+    Some(TitleDifference { card: cut(&card_words), page: cut(&page_words), card_span: None, page_rects: Vec::new() })
 }
 
 /// сколько отличий показывать в сообщении, остальные - только в `details`
@@ -289,10 +370,52 @@ fn normalize_char(c: char) -> Option<char>
         'a' => 'а', 'e' => 'е', 'o' => 'о', 'p' => 'р', 'c' => 'с', 'x' => 'х', 'y' => 'у', 'k' => 'к', 'm' => 'м',
         c => c,
     };
-    c.is_alphanumeric().then_some(c)
+    // надстрочные цифры не после цифры - сноски, в карточке их нет
+    (c.is_alphanumeric() && !is_superscript_digit(c)).then_some(c)
 }
 
-/// Текст для сравнения: нижний регистр, `ё` -> `е`, латинские буквы-двойники -> кириллица, только буквы и цифры.
+#[inline]
+fn is_superscript_digit(c: char) -> bool
+{
+    matches!(c, '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹')
+}
+
+/// маркер надстрочного индекса номера в нормализованном тексте
+const SUPERSCRIPT: char = '^';
+
+/// Надстрочный индекс сразу после цифры (`rest` начинается за ней): длина в байтах или `None`.
+/// В карточке `статья 9-1`, на странице `9¹`, у модели `9^1` / `9<sup>1</sup>`, а Tesseract индекс не видит
+/// и оставляет знак: `9!`, `9'`, `9’`, `9?`, `9°`, `9*`. Значение индекса не сравнивается - его не прочитать.
+/// Через дефис - только 1-2 цифры: диапазоны лет `2026-2030` остаются как есть
+fn superscript(rest: &str) -> Option<usize>
+{
+    let digits = |s: &str, max: usize| -> Option<usize>
+    {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=max).contains(&n).then_some(n)
+    };
+    let first = rest.chars().next()?;
+    match first
+    {
+        '-' | '^' => digits(&rest[1..], 2).map(|n| 1 + n),
+        '!' | '\'' | '’' | '?' | '°' | '*' => Some(first.len_utf8()),
+        c if is_superscript_digit(c) => Some(rest.chars().take_while(|&c| is_superscript_digit(c)).map(char::len_utf8).sum()),
+        '<' =>
+        {
+            let open = "<sup>";
+            let close = "</sup>";
+            let tag = rest.get(..open.len()).filter(|t| t.eq_ignore_ascii_case(open))?;
+            let n = digits(&rest[tag.len()..], 3)?;
+            let after = &rest[tag.len() + n..];
+            after.get(..close.len()).filter(|t| t.eq_ignore_ascii_case(close)).map(|_| tag.len() + n + close.len())
+        }
+        _ => None,
+    }
+}
+
+/// Текст для сравнения: нижний регистр, `ё` -> `е`, латинские буквы-двойники -> кириллица, только буквы и цифры;
+/// надстрочный индекс номера (`9-1`, `9¹`, `9!` от Tesseract, см. [`superscript`]) -> `9^`, сноски `¹` и теги
+/// `<sup>` в других местах вырезаются.
 /// Пробелы и переносы убираются: `П О С Т А Н О В Л Е Н И Е` и `измене-\nний` сравниваются как слитные слова.
 /// Для каждого символа хранится его байтовое смещение в исходном тексте - отличия показываются в исходном виде
 struct Normalized
@@ -307,8 +430,31 @@ impl Normalized
     {
         let mut chars = Vec::with_capacity(text.len() / 2);
         let mut offsets = Vec::with_capacity(text.len() / 2);
-        for (offset, c) in text.char_indices()
+        let mut iter = text.char_indices().peekable();
+        let mut after_digit = false;
+        while let Some((offset, c)) = iter.next()
         {
+            let skip = if after_digit
+            {
+                superscript(&text[offset..]).inspect(|_|
+                {
+                    chars.push(SUPERSCRIPT);
+                    offsets.push(offset);
+                })
+            }
+            else
+            {
+                // тег без индекса после цифры: содержимое остается, тег вырезается
+                ["<sup>", "</sup>"].into_iter().find(|tag| text[offset..].get(..tag.len()).is_some_and(|t| t.eq_ignore_ascii_case(tag))).map(str::len)
+            };
+            if let Some(len) = skip
+            {
+                let end = offset + len;
+                while iter.next_if(|&(o, _)| o < end).is_some() {}
+                after_digit = false;
+                continue;
+            }
+            after_digit = c.is_ascii_digit();
             for c in c.to_lowercase().filter_map(normalize_char)
             {
                 chars.push(c);
@@ -320,6 +466,14 @@ impl Normalized
 
     /// Фрагмент исходного текста вокруг отличия `range` (в символах `chars`), отличие в квадратных скобках,
     /// пробелы и переносы схлопнуты: `внесении измене[н]ий в`. Пустое отличие (символов нет) - `[]`
+    /// Байтовый диапазон отличия `range` (в символах `chars`) в исходном тексте, пустое отличие - пустой диапазон
+    fn span(&self, raw: &str, range: (usize, usize)) -> (usize, usize)
+    {
+        let byte = |i: usize| if i < self.offsets.len() { self.offsets[i] } else { raw.len() };
+        let byte_end = |i: usize| raw[self.offsets[i]..].chars().next().map_or(raw.len(), |c| self.offsets[i] + c.len_utf8());
+        if range.0 < range.1 { (byte(range.0), byte_end(range.1 - 1)) } else { (byte(range.0), byte(range.0)) }
+    }
+
     fn fragment(&self, raw: &str, range: (usize, usize)) -> String
     {
         let byte = |i: usize| if i < self.offsets.len() { self.offsets[i] } else { raw.len() };
@@ -335,7 +489,7 @@ impl Normalized
         let context_start = raw[..context_start].rfind(char::is_whitespace)
             .map_or(0, |i| i + raw[i..].chars().next().map_or(1, char::len_utf8));
         let context_end = raw[context_end..].find(char::is_whitespace).map_or(raw.len(), |i| context_end + i);
-        let (diff_start, diff_end) = if range.0 < range.1 { (byte(range.0), byte_end(range.1 - 1)) } else { (byte(range.0), byte(range.0)) };
+        let (diff_start, diff_end) = self.span(raw, range);
         let mut out = String::with_capacity(context_end.saturating_sub(context_start) + 2);
         push_collapsed(&mut out, &raw[context_start..diff_start]);
         out.push('[');
@@ -344,6 +498,122 @@ impl Normalized
         push_collapsed(&mut out, &raw[diff_end..context_end.max(diff_end)]);
         out.trim().to_owned()
     }
+}
+
+/// Рамки символов первой страницы, согласованные с текстом сравнения `page`
+struct PageRects
+{
+    layout: PageLayout,
+    /// байтовые смещения нормализованных символов в `layout.text` (как `Normalized::offsets`)
+    offsets: Vec<usize>,
+}
+
+/// Рамки символов первой страницы - от распознавания Tesseract. Страница из кэша, распознанная
+/// моделью-подстраховкой, - рамок нет
+async fn page_layout<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument) -> Option<PageLayout>
+{
+    model.page_layout(pdf, 1).await
+        .inspect_err(|e| tracing::debug!("Документ {}: рамки символов первой страницы не получены: {:#}", card.eo_number, e))
+        .ok()
+}
+
+/// Наименование в тексте страницы по колонкам ([`PageLayout::reading_order`]); колонок нет - `None`
+fn by_columns(layout: &PageLayout, expected: &Normalized, acceptable: f32) -> Option<(PageLayout, Normalized, Found)>
+{
+    let ordered = layout.reading_order()?;
+    let normalized = Normalized::new(&ordered.text);
+    let found = find(&expected.chars, &normalized.chars, acceptable);
+    Some((ordered, normalized, found))
+}
+
+/// Рамки для отличий, найденных в тексте `page` (кэш или распознавание): годятся, только если
+/// нормализованный текст раскладки тот же
+fn page_rects(card: &PublicationDocumentCard, layout: PageLayout, page: &Normalized) -> Option<PageRects>
+{
+    let normalized = Normalized::new(&layout.text);
+    if normalized.chars != page.chars
+    {
+        warn!("Документ {}: текст первой страницы с рамками символов не совпал с текстом сравнения, отличия без рамок", card.eo_number);
+        return None;
+    }
+    Some(PageRects { layout, offsets: normalized.offsets })
+}
+
+impl PageRects
+{
+    /// Рамки отличия `range` (нормализованные символы страницы), соседние символы строки - одной рамкой.
+    /// Пустое отличие (на странице символов нет) - узкая рамка между соседними символами
+    fn rects(&self, range: (usize, usize)) -> Vec<[f32; 4]>
+    {
+        let symbols = &self.layout.symbols;
+        // символ раскладки, в который попадает нормализованный символ i
+        let symbol = |i: usize| -> Option<usize>
+        {
+            let byte = *self.offsets.get(i)? as u32;
+            symbols.partition_point(|s| s.offset <= byte).checked_sub(1)
+        };
+        if range.0 == range.1
+        {
+            let before = range.0.checked_sub(1).and_then(symbol).map(|s| symbols[s].rect);
+            let after = symbol(range.0).map(|s| symbols[s].rect);
+            return match (before, after)
+            {
+                (Some(b), Some(a)) if same_line(&b, &a) && b[2] <= a[0] => vec![[b[2], b[1].min(a[1]), a[0].max(b[2] + 0.002), b[3].max(a[3])]],
+                (_, Some(a)) => vec![[a[0] - 0.002, a[1], a[0] + 0.002, a[3]]],
+                (Some(b), None) => vec![[b[2] - 0.002, b[1], b[2] + 0.002, b[3]]],
+                (None, None) => Vec::new(),
+            };
+        }
+        let mut rects: Vec<[f32; 4]> = Vec::new();
+        let mut last = None;
+        for s in (range.0..range.1).filter_map(symbol)
+        {
+            if last == Some(s)
+            {
+                continue;
+            }
+            last = Some(s);
+            let r = symbols[s].rect;
+            match rects.last_mut()
+            {
+                Some(prev) if same_line(prev, &r) => *prev = [prev[0].min(r[0]), prev[1].min(r[1]), prev[2].max(r[2]), prev[3].max(r[3])],
+                _ => rects.push(r),
+            }
+        }
+        rects
+    }
+}
+
+impl PageRects
+{
+    /// Рамка всех символов диапазона `range` (найденное наименование)
+    fn region(&self, range: (usize, usize)) -> Option<[f32; 4]>
+    {
+        let symbols = &self.layout.symbols;
+        let rects = (range.0..range.1)
+            .filter_map(|i| self.offsets.get(i))
+            .filter_map(|&byte| symbols.partition_point(|s| s.offset as usize <= byte).checked_sub(1))
+            .map(|s| symbols[s].rect);
+        rects.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+}
+
+/// рамки на одной строке: перекрываются по высоте больше чем на половину меньшей
+fn same_line(a: &[f32; 4], b: &[f32; 4]) -> bool
+{
+    let overlap = a[3].min(b[3]) - a[1].max(b[1]);
+    overlap > 0.5 * (a[3] - a[1]).min(b[3] - b[1])
+}
+
+/// Диапазон отличия в `complex_name` для подсветки в клиенте: `title` - срез `complex_name` ([`title`]),
+/// `span` - байты в `title`. Результат в единицах UTF-16
+fn card_span(complex_name: &str, title: &str, span: (usize, usize)) -> Option<[u32; 2]>
+{
+    let offset = (title.as_ptr() as usize).checked_sub(complex_name.as_ptr() as usize)?;
+    // title обязан быть срезом complex_name, иначе смещение бессмысленно
+    complex_name.get(offset..offset + title.len()).filter(|t| t.as_ptr() == title.as_ptr())?;
+    let utf16 = |bytes: usize| complex_name.get(..offset + bytes).map(|s| s.encode_utf16().count() as u32);
+    Some([utf16(span.0)?, utf16(span.1)?])
 }
 
 /// Добавляет текст, пробелы и переносы схлопываются в один пробел, markdown-разметка распознавания убирается
@@ -432,7 +702,7 @@ fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
     let width = m + 1;
     let mut d = vec![0u32; (n + 1) * width];
     for i in 0..=n { d[i * width] = i as u32; }
-    for j in 0..=m { d[j] = j as u32; }
+    for (j, cell) in d[..width].iter_mut().enumerate() { *cell = j as u32; }
     for i in 1..=n
     {
         for j in 1..=m
@@ -606,6 +876,42 @@ mod tests
     }
 
     #[test]
+    fn card_span_in_complex_name()
+    {
+        let title = title(DECREE).unwrap();
+        // "О" - первый символ наименования; пустой диапазон - место вставки
+        let start = DECREE.encode_utf16().position(|u| u == u16::from(b'"')).unwrap() as u32 + 1;
+        assert_eq!(card_span(DECREE, title, (0, "О".len())), Some([start, start + 1]));
+        assert_eq!(card_span(DECREE, title, (2, 2)), Some([start + 1, start + 1]));
+        // не срез complex_name - диапазона нет
+        assert_eq!(card_span(DECREE, "О внесении", (0, 2)), None);
+    }
+
+    #[test]
+    fn superscripts()
+    {
+        let card = normalize("О внесении изменений в статью 20-1 Закона");
+        assert_eq!(card.iter().filter(|&&c| c == SUPERSCRIPT).count(), 1);
+        // как это выдают Tesseract (страницы портала) и модель
+        for page in ["статью 20¹ Закона", "статью 20<sup>1</sup> Закона", "статью 20^1 Закона", "статью 20<SUP>1</SUP> Закона",
+            "статью 20! Закона", "статью 20' Закона", "статью 20’ Закона", "статью 20? Закона", "статью 20° Закона", "статью 20-1 Закона"]
+        {
+            assert_eq!(normalize(&format!("О внесении изменений в {page}")), card, "{page}");
+        }
+        // диапазоны лет и номера с буквами не трогаются
+        assert_eq!(normalize("на 2026-2030 годы"), normalize("на 20262030 годы"));
+        assert_eq!(normalize("№ 339-ФЗ"), normalize("339ФЗ"));
+        // сноска после слова и тег без индекса - вырезаются, прочие "<" не мешают
+        assert_eq!(normalize("Закона¹ о <sup>налоге</sup>"), normalize("Закона о налоге"));
+        assert_eq!(normalize("a<b> x<3"), normalize("ab x3"));
+        // отличие показывается в исходном виде
+        let raw = "статью 20! Закона";
+        let page = Normalized::new(raw);
+        let at = page.chars.iter().position(|&c| c == SUPERSCRIPT).unwrap();
+        assert_eq!(page.fragment(raw, (at, at + 1)), "статью 20[!] Закона");
+    }
+
+    #[test]
     fn shows_differences()
     {
         let title = "О внесении изменений в некоторые акты Правительства Российской Федерации";
@@ -645,6 +951,11 @@ mod tests
         assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
         let Some(CheckDetails::Title { model: Some(verdict), differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
         assert!(verdict.matches && !differences.is_empty());
+        // место отличия в complex_name - для подсветки в клиенте (UTF-16)
+        let [start, end] = differences[0].card_span.unwrap();
+        let utf16: Vec<u16> = DECREE.encode_utf16().collect();
+        assert_eq!(String::from_utf16(&utf16[start as usize..end as usize]).unwrap(), "н");
+        assert_eq!(String::from_utf16(&utf16[..start as usize]).unwrap().rsplit('"').next(), Some("О внесении измене"));
 
         // реальное расхождение
         let answer = r#"{"match": false, "differences": [{"card": "некоторые акты", "page": "отдельные акты"}]}"#;
@@ -705,7 +1016,7 @@ mod tests
     #[test]
     fn prompt_contains_title_and_differences()
     {
-        let prompt = verdict_prompt("О внесении изменений", &[TitleDifference { card: "измене[н]ий".to_owned(), page: "измене[и]ий".to_owned() }]);
+        let prompt = verdict_prompt(VerdictImage::Page, "О внесении изменений", &[TitleDifference { card: "измене[н]ий".to_owned(), page: "измене[и]ий".to_owned(), card_span: None, page_rects: Vec::new() }]);
         assert!(prompt.contains("«О внесении изменений»"));
         assert!(prompt.contains("в карточке «измене[н]ий», в распознанном тексте «измене[и]ий»"));
         assert!(prompt.contains(r#"{"match": true}"#));
@@ -745,6 +1056,230 @@ mod tests
     /// Проверка на страницах из кэша распознавания (таблица `pages` базы сервиса): CHECK_DB=law_summaries.sq3,
     /// CHECK_SHIFT=1 - каждому документу дается complex_name соседнего, все проверки должны не пройти,
     /// CHECK_PASS_SIMILARITY - верхняя граница warning_similarity (порог прохождения)
+    /// Страницы распознает Tesseract (как в сервисе, без кэша), модели нет
+    struct TesseractPages;
+    impl crate::PageModel for TesseractPages
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, _: bool) -> anyhow::Result<String>
+        {
+            let image = pdf.render_gray(page, 300)?;
+            Ok(ocr_core::recognize_upright(&mut ocr_core::Tesseract::new()?, &image)?.0.text)
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        {
+            anyhow::bail!("без модели")
+        }
+        async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+        {
+            ocr_core::layout_upright(&mut ocr_core::Tesseract::new()?, &pdf.render_gray(page, 300)?)
+        }
+    }
+
+    /// Рамки отличий на изображении: настоящий скан (распоряжение), в карточке «35» вместо «34» и лишняя «о»
+    #[tokio::test]
+    async fn differences_are_located_on_page()
+    {
+        const CARD: &str = "Распоряжение Президента Российской Федерации от 01.12.2026 № 1\n \"О признании утратившим силу пункта 35 \
+            перечня российских кредитных организаций, в отношении которых установлен запрет на сделки (операции) с акциями, \
+            долями (вкладами), составляющими их уставные капиталы, утвержденногоо распоряжением Президента Российской \
+            Федерации от 26 октября 2022 г. № 357-рп\"";
+        let cfg = TitleConfiguration { warning_similarity: [0.75, 0.999], model_second_opinion: false, ..TitleConfiguration::default() };
+        let outcome = run(&TesseractPages, &card(CARD), &pdf(), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Warning, "{:?}", outcome.message);
+        let Some(CheckDetails::Title { differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
+        let shown: Vec<_> = differences.iter().map(|d| (d.card.as_str(), d.page.as_str(), &d.page_rects)).collect();
+        assert_eq!(differences.len(), 2, "{shown:?}");
+        // «4» в «пункта 34»: одна рамка размером с цифру, в строке наименования (верхняя треть страницы)
+        let [digit] = differences[0].page_rects[..] else { panic!("{shown:?}") };
+        let [l, t, r, b] = digit;
+        assert!(r - l > 0.005 && r - l < 0.03 && b - t > 0.005 && b - t < 0.03 && b < 0.35, "{digit:?}");
+        // лишняя «о» в карточке - на странице символа нет: узкая рамка на той же строке, ниже первой
+        let [gap] = differences[1].page_rects[..] else { panic!("{shown:?}") };
+        assert!(gap[2] - gap[0] < 0.02 && gap[1] > t && gap[3] < 0.45, "{gap:?}");
+    }
+
+    /// Мнение модели - по фрагменту с наименованием из PDF, а не по всей странице портала
+    #[tokio::test]
+    async fn model_sees_title_fragment()
+    {
+        struct Model(std::sync::Mutex<Option<Vec<u8>>>);
+        impl crate::PageModel for Model
+        {
+            async fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, fresh: bool) -> anyhow::Result<String>
+            {
+                TesseractPages.page_text(card, pdf, page, fresh).await
+            }
+            async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+            {
+                TesseractPages.page_layout(pdf, page).await
+            }
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+            {
+                anyhow::bail!("вся страница не нужна")
+            }
+            async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str) -> anyhow::Result<String>
+            {
+                assert!(prompt.starts_with("На изображении фрагмент первой страницы"), "{prompt}");
+                *self.0.lock().unwrap() = Some(png);
+                Ok(r#"{"match": false, "differences": [{"card": "пункта 35", "page": "пункта 34"}]}"#.to_owned())
+            }
+        }
+        const CARD: &str = "Распоряжение Президента Российской Федерации от 01.12.2026 № 1\n \"О признании утратившим силу пункта 35 \
+            перечня российских кредитных организаций, в отношении которых установлен запрет на сделки (операции) с акциями, \
+            долями (вкладами), составляющими их уставные капиталы, утвержденного распоряжением Президента Российской \
+            Федерации от 26 октября 2022 г. № 357-рп\"";
+        let model = Model(std::sync::Mutex::new(None));
+        let cfg = TitleConfiguration { warning_similarity: [0.75, 0.999], ..TitleConfiguration::default() };
+        let outcome = run(&model, &card(CARD), &pdf(), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Failed, "{:?}", outcome.message);
+        let png = model.0.lock().unwrap().take().expect("модели показан фрагмент");
+        let mut decoder = zune_png::PngDecoder::new(zune_png::zune_core::bytestream::ZCursor::new(&png));
+        decoder.decode_headers().unwrap();
+        let (w, h) = decoder.dimensions().unwrap();
+        // страница при 200 dpi ~1650x2340: фрагмент - блок наименования из 7 строк, широкий и невысокий
+        assert!(w > 800 && w < 1650 && h > 200 && h < 800, "{w}x{h}");
+        if let Ok(path) = std::env::var("CHECK_SAVE_FRAGMENT")
+        {
+            std::fs::write(path, &png).unwrap();
+        }
+    }
+
+    /// Выгрузка запросов мнения модели для сравнения «вся страница портала» против «фрагмент с наименованием»:
+    /// CHECK_EO="..." CHECK_DUMP=каталог. Случаи: `real` - как есть (если есть отличия), `card` - опечатка в карточке
+    /// (ответ должен быть match=false), `ocr` - ошибка распознавания, карточка верная (match=true)
+    #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: CHECK_EO=\"...\" CHECK_DUMP=/tmp/verdicts cargo test -p checker-core --release dump_verdict_requests -- --ignored --nocapture"]
+    async fn dump_verdict_requests()
+    {
+        struct Recorder
+        {
+            /// ошибка распознавания: замена в тексте страницы (той же длины - смещения рамок не сдвигаются)
+            inject: Option<(String, String)>,
+            fragment: std::sync::Mutex<Option<(String, Vec<u8>)>>,
+        }
+        impl Recorder
+        {
+            fn inject(&self, text: String) -> String
+            {
+                match &self.inject { Some((from, to)) => text.replacen(from.as_str(), to, 1), None => text }
+            }
+        }
+        impl crate::PageModel for Recorder
+        {
+            async fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, fresh: bool) -> anyhow::Result<String>
+            {
+                Ok(self.inject(TesseractPages.page_text(card, pdf, page, fresh).await?))
+            }
+            async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+            {
+                let mut layout = TesseractPages.page_layout(pdf, page).await?;
+                layout.text = self.inject(std::mem::take(&mut layout.text));
+                Ok(layout)
+            }
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+            {
+                Ok(r#"{"match": true}"#.to_owned())
+            }
+            async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str) -> anyhow::Result<String>
+            {
+                *self.fragment.lock().unwrap() = Some((prompt.to_owned(), png));
+                Ok(r#"{"match": true}"#.to_owned())
+            }
+        }
+        /// опечатка в слове: средняя гласная заменяется другой
+        fn typo(word: &str) -> Option<String>
+        {
+            let chars: Vec<char> = word.chars().collect();
+            let i = (chars.len() / 2..chars.len() - 1).find(|&i| "оаеи".contains(chars[i]))?;
+            let mut out = chars.clone();
+            out[i] = match chars[i] { 'о' => 'а', 'а' => 'о', 'е' => 'и', _ => 'е' };
+            Some(out.into_iter().collect())
+        }
+
+        let dir = std::path::PathBuf::from(std::env::var("CHECK_DUMP").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = publication_core::PortalService::create_reqwest_service(publication_core::test_configuration());
+        let cfg = TitleConfiguration { warning_similarity: [0.5, 0.9999], ..TitleConfiguration::default() };
+        for eo in std::env::var("CHECK_EO").unwrap().split_whitespace()
+        {
+            // портал иногда обрывает ответ - документ пропускается, а не весь прогон
+            let Ok(card) = service.fetch_document(eo).await else { println!("{eo}: карточка не получена"); continue };
+            let Ok(publication_core::PdfDownload::Loaded(data)) = service.get_pdf(&card, 200 << 20).await else { println!("{eo}: PDF не получен"); continue };
+            let pdf = PdfDocument::open(data).unwrap();
+            std::fs::write(dir.join(format!("{eo}.page.png")), service.get_png(&card.id, 1).await.unwrap()).unwrap();
+            let title = title(&card.complex_name).unwrap().to_owned();
+            // слово для опечатки: первое длинное в наименовании, которое есть в тексте страницы
+            let page_text = TesseractPages.page_text(&card, &pdf, 1, true).await.unwrap();
+            let word = title.split(|c: char| !c.is_alphabetic()).find(|w| w.chars().count() >= 7 && page_text.contains(w) && typo(w).is_some());
+            let mut cases = vec![("real", card.clone(), None, None)];
+            if let Some(word) = word
+            {
+                let wrong = typo(word).unwrap();
+                let mut bad_card = card.clone();
+                let (head, tail) = card.complex_name.split_once('\n').unwrap_or((&card.complex_name, ""));
+                bad_card.complex_name = format!("{}\n{}", head, tail.replacen(word, &wrong, 1));
+                cases.push(("card", bad_card, None, Some(false)));
+                cases.push(("ocr", card.clone(), Some((word.to_owned(), wrong)), Some(true)));
+            }
+            for (case, card, inject, expected) in cases
+            {
+                let model = Recorder { inject, fragment: std::sync::Mutex::new(None) };
+                let outcome = run(&model, &card, &pdf, &cfg, true).await;
+                let Some(CheckDetails::Title { differences, .. }) = &outcome.details else { continue };
+                let Some((fragment_prompt, png)) = model.fragment.lock().unwrap().take() else
+                {
+                    println!("{eo} {case}: фрагмента нет ({:?}, отличий {})", outcome.status, differences.len());
+                    continue;
+                };
+                let title = super::title(&card.complex_name).unwrap();
+                let name = format!("{eo}.{case}");
+                std::fs::write(dir.join(format!("{name}.fragment.png")), png).unwrap();
+                std::fs::write(dir.join(format!("{name}.fragment.txt")), fragment_prompt).unwrap();
+                std::fs::write(dir.join(format!("{name}.page.txt")), verdict_prompt(VerdictImage::Page, title, differences)).unwrap();
+                // real: ожидание неизвестно заранее (у 1300202612020012 - ошибка карточки)
+                std::fs::write(dir.join(format!("{name}.expected")), expected.map_or("?".to_owned(), |e| e.to_string())).unwrap();
+                println!("{eo} {case}: {:?} {:?}", outcome.status, differences.iter().map(|d| (&d.card, &d.page)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// Наименования документов портала против первой страницы, распознанной Tesseract, без модели:
+    /// CHECK_EO="0001202612010024 ..." (номера через пробел)
+    #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: CHECK_EO=\"...\" cargo test -p checker-core --release tesseract_titles -- --ignored --nocapture"]
+    async fn tesseract_titles()
+    {
+        let service = publication_core::PortalService::create_reqwest_service(publication_core::test_configuration());
+        // CHECK_PASS_SIMILARITY=0.9999 - отличия и рамки и у почти совпавших
+        let pass = std::env::var("CHECK_PASS_SIMILARITY").ok().and_then(|s| s.parse().ok());
+        let defaults = TitleConfiguration::default();
+        let cfg = TitleConfiguration { model_second_opinion: false, warning_similarity: [defaults.warning_similarity[0], pass.unwrap_or(defaults.warning_similarity[1])], ..defaults };
+        for eo in std::env::var("CHECK_EO").unwrap().split_whitespace()
+        {
+            // портал иногда обрывает ответ - документ пропускается, а не весь прогон
+            let Ok(card) = service.fetch_document(eo).await else { println!("{eo}: карточка не получена"); continue };
+            let Ok(publication_core::PdfDownload::Loaded(data)) = service.get_pdf(&card, 200 << 20).await else { println!("{eo}: PDF не получен"); continue };
+            let pdf = PdfDocument::open(data).unwrap();
+            let outcome = run(&TesseractPages, &card, &pdf, &cfg, true).await;
+            // текст по колонкам (штамп рядом с наименованием): сколько было бы без них
+            if let (Some(title), Ok(layout)) = (title(&card.complex_name), TesseractPages.page_layout(&pdf, 1).await)
+            {
+                let expected = Normalized::new(title);
+                let plain = find(&expected.chars, &Normalized::new(&layout.text).chars, cfg.warning_similarity[0]).similarity;
+                let columns = by_columns(&layout, &expected, cfg.warning_similarity[0]).map(|(_, _, f)| f.similarity);
+                println!("{eo}: по строкам {plain:.4}, по колонкам {columns:?}");
+            }
+            let detail = match &outcome.details
+            {
+                Some(CheckDetails::Title { title_similarity, differences, .. }) =>
+                    format!("{:.4} {:?} doc_id={} rects={:?}", title_similarity, differences.iter().map(|d| (&d.card, &d.page)).collect::<Vec<_>>(),
+                        card.id, differences.iter().map(|d| &d.page_rects).collect::<Vec<_>>()),
+                _ => String::new(),
+            };
+            println!("{eo}: {:?} {} {}", outcome.status, detail, outcome.message.unwrap_or_default());
+        }
+    }
+
     #[tokio::test]
     #[ignore = "нужна база с распознанными страницами, запуск: CHECK_DB=... cargo test -p checker-core cached_pages -- --ignored --nocapture"]
     async fn cached_pages()

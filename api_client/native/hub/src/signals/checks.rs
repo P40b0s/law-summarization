@@ -287,7 +287,9 @@ impl From<shared::CheckResult> for CheckResult
                     model_differences = verdict.differences.into_iter().map(Into::into).collect();
                 }
                 let pages = if problem { vec![1] } else { Vec::new() };
-                (pages, Vec::new(), Some(title_similarity), differences.into_iter().map(Into::into).collect())
+                let complex_name = value.complex_name.as_str();
+                let differences = differences.into_iter().map(|d| TitleDifference::new(d, complex_name)).collect();
+                (pages, Vec::new(), Some(title_similarity), differences)
             }
             // наименование не распознано (ошибка модели) - тоже смотреть первую страницу
             None if problem && value.check == shared::CheckKind::Title => (vec![1], Vec::new(), None, Vec::new()),
@@ -319,13 +321,91 @@ pub struct TitleDifference
 {
     pub card: String,
     pub page: String,
+    /// где отличие в `complex_name` - для подсветки в наименовании карточки
+    pub card_span: Option<CardSpan>,
+    /// где отличие на изображении первой страницы (доли страницы), пусто - рамок нет
+    pub page_rects: Vec<PageRect>,
 }
+
+/// Рамка на изображении страницы в долях ее ширины и высоты (0..1)
+#[derive(Serialize, SignalPiece, Debug, PartialEq)]
+pub struct PageRect
+{
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+impl From<[f32; 4]> for PageRect
+{
+    fn from([left, top, right, bottom]: [f32; 4]) -> Self
+    {
+        Self { left, top, right, bottom }
+    }
+}
+
+/// Диапазон `[start, end)` в строке клиента (единицы UTF-16, как индексы `String` в Dart), пустой - место,
+/// где на странице лишние символы
+#[derive(Serialize, SignalPiece, Debug, PartialEq)]
+pub struct CardSpan
+{
+    pub start: u32,
+    pub end: u32,
+}
+
+impl TitleDifference
+{
+    /// Отличие наименования; в старых отчетах диапазона нет - ищется по фрагменту с контекстом
+    fn new(value: shared::TitleDifference, complex_name: &str) -> Self
+    {
+        let card_span = value.card_span.map(|[start, end]| CardSpan { start, end })
+            .or_else(|| find_span(complex_name, &value.card));
+        let page_rects = value.page_rects.into_iter().map(Into::into).collect();
+        Self { card: value.card, page: value.page, card_span, page_rects }
+    }
+}
+
+/// отличия из ответа модели - без диапазона: модель пересказывает своими словами
 impl From<shared::TitleDifference> for TitleDifference
 {
     fn from(value: shared::TitleDifference) -> Self
     {
-        Self { card: value.card, page: value.page }
+        Self { card: value.card, page: value.page, card_span: None, page_rects: Vec::new() }
     }
+}
+
+/// Место отличия `fragment` (`внесении измене[н]ий в`, пробелы схлопнуты, markdown убран - как на сервере)
+/// в `complex_name`: первое вхождение контекста с отличием
+fn find_span(complex_name: &str, fragment: &str) -> Option<CardSpan>
+{
+    let open = fragment.find('[')?;
+    let close = open + fragment[open..].find(']')?;
+    let (before, diff, after) = (&fragment[..open], &fragment[open + 1..close], &fragment[close + 1..]);
+    // наименование так же схлопнуто: символ и его смещение в UTF-16
+    let mut text: Vec<(char, u32)> = Vec::with_capacity(complex_name.len() / 2);
+    let mut utf16 = 0u32;
+    for c in complex_name.chars()
+    {
+        match c
+        {
+            '*' | '#' | '`' | '_' => (),
+            c if c.is_whitespace() => if text.last().is_some_and(|&(last, _)| last != ' ') { text.push((' ', utf16)) },
+            c => text.push((c, utf16)),
+        }
+        utf16 += c.len_utf16() as u32;
+    }
+    let needle: Vec<char> = before.chars().chain(diff.chars()).chain(after.chars()).collect();
+    if needle.is_empty()
+    {
+        return None;
+    }
+    let at = text.windows(needle.len()).position(|w| w.iter().map(|&(c, _)| c).eq(needle.iter().copied()))?;
+    let start = at + before.chars().count();
+    let end = start + diff.chars().count();
+    let offset = |i: usize| text.get(i).map_or(utf16, |&(_, o)| o);
+    // конец - сразу за последним символом отличия, а не на начале следующего (между ними могут быть пробелы)
+    let end_offset = if end > start { text[end - 1].1 + text[end - 1].0.len_utf16() as u32 } else { offset(start) };
+    Some(CardSpan { start: offset(start), end: end_offset })
 }
 
 // enum'ы объявлены явно: `rinf gen` не видит типы, созданные макросом
@@ -361,3 +441,41 @@ from_shared!(CheckKind { BlankPages, Title });
 from_shared!(CheckStatus { Passed, Warning, Failed, Error, Skipped });
 from_shared!(ReportStatus { Queued, Running, Done, Failed, Cancelled });
 from_shared!(ReportTrigger { Schedule, Manual });
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    const NAME: &str = "Постановление Правительства Российской Федерации от 25.11.2026 № 1576\n \"О внесении изменений в некоторые  акты\nПравительства\"";
+
+    fn cut(span: &CardSpan) -> String
+    {
+        let units: Vec<u16> = NAME.encode_utf16().collect();
+        String::from_utf16(&units[span.start as usize..span.end as usize]).unwrap()
+    }
+
+    #[test]
+    fn finds_span_in_old_reports()
+    {
+        let span = find_span(NAME, "внесении измене[н]ий в некоторые").unwrap();
+        assert_eq!(cut(&span), "н");
+        assert_eq!(&NAME[..NAME.char_indices().nth(span.start as usize).unwrap().0], "Постановление Правительства Российской Федерации от 25.11.2026 № 1576\n \"О внесении измене");
+        // контекст через схлопнутые пробелы и перенос
+        let span = find_span(NAME, "некоторые [акты] Правительства").unwrap();
+        assert_eq!(cut(&span), "акты");
+        // пустое отличие - место вставки
+        let span = find_span(NAME, "в некоторые[] акты").unwrap();
+        assert_eq!(span.start, span.end);
+        assert_eq!(find_span(NAME, "чего-то [нет] здесь"), None);
+        assert_eq!(find_span(NAME, "без скобок"), None);
+    }
+
+    #[test]
+    fn server_span_wins()
+    {
+        let d = TitleDifference::new(shared::TitleDifference { card: "x[y]z".to_owned(), page: String::new(), card_span: Some([3, 4]), page_rects: vec![[0.1, 0.2, 0.3, 0.4]] }, NAME);
+        assert_eq!(d.card_span, Some(CardSpan { start: 3, end: 4 }));
+        assert_eq!(d.page_rects, [PageRect { left: 0.1, top: 0.2, right: 0.3, bottom: 0.4 }]);
+    }
+}

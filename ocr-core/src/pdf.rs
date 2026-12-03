@@ -81,6 +81,35 @@ impl GrayPage
     {
         crate::GrayImage { pixels: &self.pixels, width: self.width, height: self.height, ppi: self.ppi }
     }
+
+    /// Фрагмент страницы: `rect` - левый, верхний, правый, нижний край в долях страницы (обрезается по ее краям)
+    pub fn crop(&self, rect: [f32; 4]) -> anyhow::Result<GrayPage>
+    {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let px = |v: f32, size: f32| (v.clamp(0.0, 1.0) * size).round() as usize;
+        let (left, right) = (px(rect[0], w), px(rect[2], w));
+        let (top, bottom) = (px(rect[1], h), px(rect[3], h));
+        if left >= right || top >= bottom
+        {
+            bail!("Пустой фрагмент страницы {:?}", rect);
+        }
+        let mut pixels = Vec::with_capacity((right - left) * (bottom - top));
+        for row in self.pixels.chunks_exact(self.width as usize).skip(top).take(bottom - top)
+        {
+            pixels.extend_from_slice(&row[left..right]);
+        }
+        Ok(GrayPage { pixels, width: (right - left) as u32, height: (bottom - top) as u32, ppi: self.ppi })
+    }
+
+    /// PNG в оттенках серого (8 бит)
+    pub fn to_png(&self) -> anyhow::Result<Vec<u8>>
+    {
+        use zune_png::zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+        let options = EncoderOptions::new(self.width as usize, self.height as usize, ColorSpace::Luma, BitDepth::Eight);
+        let mut png = Vec::with_capacity(self.pixels.len() / 4);
+        zune_png::PngEncoder::new(&self.pixels, options).encode(&mut png).map_err(|e| anyhow!("Не удалось закодировать PNG: {:?}", e))?;
+        Ok(png)
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +138,25 @@ mod tests
             let ink = page.pixels.iter().filter(|&&p| p < 128).count();
             assert!(ink > page.pixels.len() / 200, "{name}: на странице есть текст, темных пикселей {ink}");
         }
+    }
+
+    #[test]
+    fn crops_to_png()
+    {
+        let page = fixture("ccitt_page.pdf").render_gray(1, 100).unwrap();
+        let part = page.crop([0.1, 0.2, 0.6, 0.3]).unwrap();
+        assert_eq!((part.width, part.height), (((0.6 - 0.1) * page.width as f32).round() as u32, ((0.3 - 0.2) * page.height as f32).round() as u32));
+        // строка фрагмента - кусок строки страницы
+        let top = (0.2 * page.height as f32).round() as usize;
+        let left = (0.1 * page.width as f32).round() as usize;
+        assert_eq!(&part.pixels[..part.width as usize], &page.pixels[top * page.width as usize + left..][..part.width as usize]);
+        // края за страницей обрезаются, пустой фрагмент - ошибка
+        assert_eq!(page.crop([-1.0, -1.0, 2.0, 2.0]).unwrap().pixels, page.pixels);
+        assert!(page.crop([0.5, 0.5, 0.5, 0.6]).is_err());
+        // PNG читается обратно
+        let png = part.to_png().unwrap();
+        let mut decoder = zune_png::PngDecoder::new(zune_png::zune_core::bytestream::ZCursor::new(&png));
+        assert_eq!(decoder.decode_raw().unwrap(), part.pixels);
     }
 
     #[test]

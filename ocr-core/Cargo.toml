@@ -11,10 +11,11 @@ bytes.workspace = true
 tokio = { workspace = true, default-features = false }
 tracing.workspace = true
 hayro = "0.9"
+# фрагменты страниц в PNG для модели (уже в дереве зависимостей, чистый Rust)
+zune-png = "0.5.2"
 
 [build-dependencies]
 pkg-config = "0.3"
 
 [dev-dependencies]
 tokio.workspace = true
-zune-png = "0.5.2"

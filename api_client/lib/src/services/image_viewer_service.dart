@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show Rect;
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/events/documents_events.dart';
 import 'package:api_client/src/providers/image_provider.dart';
@@ -40,8 +41,10 @@ class ImageViewerService
   }
 
   ///Показывает страницу [page] документа; у того же документа страницы берутся из кэша
-  void openDocument(String docId, int pagesCount, int page)
+  ///[marks] - рамки поверх страниц (номер страницы -> рамки в долях страницы)
+  void openDocument(String docId, int pagesCount, int page, {Map<int, List<Rect>> marks = const {}})
   {
+    provider.setMarks(marks);
     if (provider.currentImage == null || provider.docId != docId)
     {
       provider.setDocument(docId, page, pagesCount);

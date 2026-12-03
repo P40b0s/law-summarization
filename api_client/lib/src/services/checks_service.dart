@@ -118,7 +118,7 @@ class ChecksService
   void openPage(DocumentChecks doc, int page)
   {
     provider.selectDocument(doc.eoNumber);
-    viewer.openDocument(doc.docId, doc.pagesCount, page);
+    viewer.openDocument(doc.docId, doc.pagesCount, page, marks: {1: doc.titleMarks});
   }
 
   ///Фильтр «только проблемные»: если открытый документ скрыт, открывается первый видимый

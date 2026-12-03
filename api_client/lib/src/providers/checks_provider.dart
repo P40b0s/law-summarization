@@ -25,6 +25,12 @@ class DocumentChecks
       results = [first],
       hasProblem = isProblem(first.status);
   DocumentChecks._(this.eoNumber, this.docId, this.complexName, this.pagesCount, this.results, this.hasProblem);
+  ///места отличий наименования на первой странице (доли страницы)
+  List<Rect> get titleMarks => [
+    for (final r in results)
+      for (final d in r.differences)
+        for (final p in d.pageRects) Rect.fromLTRB(p.left, p.top, p.right, p.bottom),
+  ];
   ///первая проблемная страница (для пустых страниц - первая пустая или нечитаемая), иначе первая
   int get firstProblemPage
   {

@@ -8,7 +8,7 @@ use anyhow::{Context, anyhow};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::{PdfDocument, Rotation, Tesseract, recognize_upright};
+use crate::{GrayPage, PageLayout, PdfDocument, Rotation, Tesseract, layout_upright, recognize_upright};
 
 /// разрешение отрисовки страниц: Tesseract рассчитан на 300 dpi, сканы портала в основном такие
 const OCR_DPI: u32 = 300;
@@ -17,7 +17,14 @@ struct Job
 {
     pdf: PdfDocument,
     page: u32,
-    respond: oneshot::Sender<anyhow::Result<String>>,
+    respond: Respond,
+}
+
+/// что нужно от страницы: текст или текст с рамками символов
+enum Respond
+{
+    Text(oneshot::Sender<anyhow::Result<String>>),
+    Layout(oneshot::Sender<anyhow::Result<PageLayout>>),
 }
 
 /// Распознавание страниц PDF. Клонирование дешевое, все клоны работают с одним пулом.
@@ -58,8 +65,21 @@ impl OcrEngine
     pub async fn recognize(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<String>
     {
         let (respond, result) = oneshot::channel();
-        self.jobs.send(Job { pdf: pdf.clone(), page, respond }).map_err(|_| anyhow!("Пул распознавания остановлен"))?;
+        self.send(pdf, page, Respond::Text(respond))?;
         result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
+    }
+
+    /// Текст страницы с рамками символов (в долях страницы) - для подсветки отличий на изображении
+    pub async fn layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<PageLayout>
+    {
+        let (respond, result) = oneshot::channel();
+        self.send(pdf, page, Respond::Layout(respond))?;
+        result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
+    }
+
+    fn send(&self, pdf: &PdfDocument, page: u32, respond: Respond) -> anyhow::Result<()>
+    {
+        self.jobs.send(Job { pdf: pdf.clone(), page, respond }).map_err(|_| anyhow!("Пул распознавания остановлен"))
     }
 }
 
@@ -74,35 +94,47 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>)
             Ok(job) => job,
             Err(_) => return,
         };
-        // паника в Tesseract или hayro не должна убивать поток пула: задача получает ошибку, экземпляр пересоздается
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recognize(&mut tesseract, &job.pdf, job.page)))
-            .unwrap_or_else(|_|
-            {
-                tesseract = None;
-                Err(anyhow!("Сбой распознавания страницы {}", job.page))
-            });
-        if let Err(e) = &result
+        match job.respond
         {
-            warn!("Распознавание страницы {}: {:#}", job.page, e);
+            Respond::Text(respond) =>
+            {
+                let result = guarded(&mut tesseract, &job.pdf, job.page, |t, image|
+                {
+                    let (recognized, rotation) = recognize_upright(t, image)?;
+                    if rotation != Rotation::None
+                    {
+                        debug!("Страница {} распознана с поворотом {:?}, уверенность {}", job.page, rotation, recognized.confidence);
+                    }
+                    Ok(recognized.text)
+                });
+                let _ = respond.send(result);
+            }
+            Respond::Layout(respond) => { let _ = respond.send(guarded(&mut tesseract, &job.pdf, job.page, layout_upright)); }
         }
-        let _ = job.respond.send(result);
     }
 }
 
-fn recognize(tesseract: &mut Option<Tesseract>, pdf: &PdfDocument, page: u32) -> anyhow::Result<String>
+/// Отрисовка страницы и распознавание `work` экземпляром потока (создается при первой странице).
+/// Паника в Tesseract или hayro не убивает поток пула: задача получает ошибку, экземпляр пересоздается
+fn guarded<T>(tesseract: &mut Option<Tesseract>, pdf: &PdfDocument, page: u32,
+    work: impl FnOnce(&mut Tesseract, &GrayPage) -> anyhow::Result<T>) -> anyhow::Result<T>
 {
-    let image = pdf.render_gray(page, OCR_DPI)?;
-    let tesseract = match tesseract
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
     {
-        Some(t) => t,
-        None => tesseract.insert(Tesseract::new()?),
-    };
-    let (recognized, rotation) = recognize_upright(tesseract, &image)?;
-    if rotation != Rotation::None
+        let image = pdf.render_gray(page, OCR_DPI)?;
+        let instance = match tesseract
+        {
+            Some(t) => t,
+            None => tesseract.insert(Tesseract::new()?),
+        };
+        work(instance, &image)
+    }))
+    .unwrap_or_else(|_|
     {
-        debug!("Страница {} распознана с поворотом {:?}, уверенность {}", page, rotation, recognized.confidence);
-    }
-    Ok(recognized.text)
+        *tesseract = None;
+        Err(anyhow!("Сбой распознавания страницы {}", page))
+    })
+    .inspect_err(|e| warn!("Распознавание страницы {}: {:#}", page, e))
 }
 
 #[cfg(test)]
@@ -135,5 +167,10 @@ mod tests
         // ошибка страницы не ломает пул
         assert!(engine.recognize(&ccitt, 5).await.is_err());
         assert!(engine.recognize(&ccitt, 1).await.is_ok());
+        // рамки символов: тот же текст, рамки в долях страницы
+        let layout = engine.layout(&ccitt, 1).await.unwrap();
+        assert_eq!(words(&layout.text), a);
+        assert!(layout.symbols.iter().all(|s| s.rect.iter().all(|v| (0.0..=1.0).contains(v)) && s.rect[0] < s.rect[2]));
+        assert!(engine.layout(&ccitt, 5).await.is_err());
     }
 }

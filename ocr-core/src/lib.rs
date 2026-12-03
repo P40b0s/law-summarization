@@ -4,15 +4,16 @@
 //! - [`Tesseract`] - один экземпляр распознавания (не потокобезопасен);
 //! - [`OcrEngine`] - пул потоков с экземплярами Tesseract для сервиса
 
+mod columns;
 mod engine;
 mod orientation;
 mod pdf;
 mod tesseract;
 
 pub use engine::OcrEngine;
-pub use orientation::{Rotation, recognize_upright};
+pub use orientation::{PageLayout, PageSymbol, Rotation, layout_upright, recognize_upright};
 pub use pdf::{GrayPage, PdfDocument};
-pub use tesseract::{GrayImage, Recognized, Tesseract};
+pub use tesseract::{GrayImage, Layout, Recognized, Symbol, Tesseract};
 
 /// Оценка числа токенов текста для модели (Qwen) без запроса к ней: по замеру на страницах портала
 /// 1.84..2.90 символа на токен (в среднем 2.43), берется 1.8 - фрагменты не переполнят контекст

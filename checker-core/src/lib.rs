@@ -19,7 +19,7 @@ use futures::StreamExt;
 use arc_swap::ArcSwap;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use publication_core::{PdfDownload, PortalService, PublicationDocumentCard};
-pub use ocr_core::PdfDocument;
+pub use ocr_core::{PageLayout, PdfDocument};
 use shared::{CheckReportInfo, CheckReportResponse, DocumentRecheckInfo, ReportStatus, ReportTrigger};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
@@ -66,9 +66,21 @@ pub trait PageModel: Send + Sync + 'static
 {
     /// ответ модели на вопрос `prompt` по изображению страницы (без кэша)
     fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// ответ модели на вопрос `prompt` по изображению `png` (фрагмент страницы). По умолчанию - по всей
+    /// первой странице ([`Self::ask_page`])
+    fn ask_image(&self, card: &PublicationDocumentCard, _png: Vec<u8>, prompt: &str) -> impl Future<Output = anyhow::Result<String>> + Send
+    {
+        self.ask_page(card, 1, prompt)
+    }
     /// текст страницы из уже скачанного PDF документа. `fresh` - распознать заново, без кэша (повторная
     /// проверка: документ могли заменить)
     fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, fresh: bool) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// текст страницы с рамками символов (Tesseract, без кэша) - для подсветки отличий на изображении.
+    /// По умолчанию рамок нет: отличия показываются только текстом
+    fn page_layout(&self, _pdf: &PdfDocument, _page: u32) -> impl Future<Output = anyhow::Result<PageLayout>> + Send
+    {
+        async { Err(anyhow::anyhow!("рамки символов не поддерживаются")) }
+    }
 }
 
 /// Проверка в очереди
