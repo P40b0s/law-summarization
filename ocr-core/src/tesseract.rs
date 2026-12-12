@@ -26,12 +26,19 @@ const RIL_WORD: c_int = 3;
 const RIL_SYMBOL: c_int = 4;
 /// leptonica `L_SEVERITY_ERROR`: только ошибки
 const L_SEVERITY_ERROR: c_int = 5;
+/// leptonica `L_SEVERITY_NONE`: без сообщений
+const L_SEVERITY_NONE: c_int = 6;
 
 /// Предупреждения leptonica не нужны: Tesseract упаковывает картинку каждой строки в PNG в памяти
 /// (`ImageData::SetPix`), а статическая leptonica сервера собрана без libpng (build/Containerfile.musl) -
 /// на каждую строку `changeFormatForMissingLib: png library missing; output bmp format`. BMP читается
 /// обратно так же и дешевле сжатия PNG, распознавание не меняется
-static QUIET_LEPTONICA: std::sync::Once = std::sync::Once::new();
+///
+/// Создание экземпляра - вообще без сообщений: Tesseract в конструкторе (`DebugPixa`) загружает шрифт для отладочных
+/// картинок, он встроен в leptonica в TIFF, а libtiff в статической сборке нет - на каждый экземпляр 4 строки
+/// `pixReadMemTiff: function not present ... bmfCreate: font pixa not made`. Шрифт распознаванию не нужен.
+/// Уровень сообщений leptonica глобальный: создание экземпляров - по одному, под блокировкой
+static LEPTONICA_QUIET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[allow(non_camel_case_types)]
 type TessResultIterator = c_void;
@@ -119,8 +126,20 @@ impl Tesseract
 {
     pub fn new() -> anyhow::Result<Self>
     {
-        // SAFETY: глобальная настройка leptonica без указателей, один раз до первого экземпляра
-        QUIET_LEPTONICA.call_once(|| unsafe { setMsgSeverity(L_SEVERITY_ERROR); });
+        let _quiet = LEPTONICA_QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: глобальная настройка leptonica без указателей; после создания - только ошибки (в том числе при выходе
+        // по ошибке ниже)
+        unsafe { setMsgSeverity(L_SEVERITY_NONE); }
+        struct Restore;
+        impl Drop for Restore
+        {
+            fn drop(&mut self)
+            {
+                // SAFETY: как выше
+                unsafe { setMsgSeverity(L_SEVERITY_ERROR); }
+            }
+        }
+        let _restore = Restore;
         // SAFETY: TessBaseAPICreate без аргументов, NULL проверяется
         let handle = unsafe { TessBaseAPICreate() };
         if handle.is_null()
