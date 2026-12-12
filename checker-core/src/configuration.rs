@@ -74,13 +74,13 @@ impl CheckerConfiguration
     /// Подбираемые параметры проверок
     pub fn settings(&self) -> CheckerSettings
     {
-        CheckerSettings { max_pdf_mb: self.max_pdf_mb, blank_page: self.blank_page, title: self.title }
+        CheckerSettings { max_pdf_mb: self.max_pdf_mb, blank_page: self.blank_page, title: self.title.clone() }
     }
 
     /// Заменяет подбираемые параметры, остальное (расписание, сроки хранения) не меняется
-    pub fn with_settings(&self, settings: CheckerSettings) -> Self
+    pub fn with_settings(&self, settings: &CheckerSettings) -> Self
     {
-        Self { max_pdf_mb: settings.max_pdf_mb, blank_page: settings.blank_page, title: settings.title, ..self.clone() }
+        Self { max_pdf_mb: settings.max_pdf_mb, blank_page: settings.blank_page, title: settings.title.clone(), ..self.clone() }
     }
 }
 

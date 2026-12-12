@@ -277,7 +277,7 @@ pub struct CheckReportResponse
 }
 
 /// Подбираемые параметры проверок (`[checker]`): меняются через API без перезапуска и сохраняются в config.toml
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct CheckerSettings
 {
     /// PDF документа больше (МБ) не скачивается: обе проверки документа - `error`
@@ -321,7 +321,7 @@ impl Default for BlankPageSettings
 
 /// `[checker.title]` - наименование из карточки против первой страницы (номер и дата не сравниваются).
 /// Страница распознается моделью с низким приоритетом (ждет суммаризацию), результат идет в кэш страниц
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct TitleSettings
 {
@@ -333,13 +333,77 @@ pub struct TitleSettings
     /// для `warning` - второе мнение модели по изображению первой страницы: совпадает - `passed`,
     /// не совпадает - `failed`, ответ не получен - остается `warning`
     pub model_second_opinion: bool,
+    /// начало преамбулы: строка страницы, начинающаяся так (с учетом регистра), - конец зоны наименования.
+    /// Наименование ищется только выше: ниже его повторяют пункт 1 и ссылки на другие акты
+    pub preamble: Vec<String>,
+    /// постановляющая часть: слово (без учета регистра, разрядки и переносов) - конец зоны наименования
+    pub operative: Vec<String>,
+    /// штампы в рамке рядом с наименованием вырезаются перед распознаванием первой страницы
+    pub stamps: StampSettings,
+    /// пыль скана (точки не больше стольких мм) убирается перед распознаванием первой страницы: на зашумленных
+    /// сканах Tesseract читает ее как `. -. |` внутри строк. Точка и запятая текста ~0.5 мм. 0 - не убирается
+    pub speck_mm: f32,
 }
 
 impl Default for TitleSettings
 {
     fn default() -> Self
     {
-        Self { enabled: true, warning_similarity: [0.75, 0.9], model_second_opinion: true }
+        let list = |items: &[&str]| items.iter().map(|&s| s.to_owned()).collect();
+        Self
+        {
+            enabled: true,
+            warning_similarity: [0.75, 0.9],
+            model_second_opinion: true,
+            preamble: list(&["В соответствии", "В соответствие", "На основании", "В целях", "В связи", "Руководствуясь", "Во исполнение", "В рамках"]),
+            operative: list(&["постановляет", "постановляю", "приказываю", "приказывает", "распоряжаюсь", "распоряжается"]),
+            stamps: StampSettings::default(),
+            speck_mm: 0.25,
+        }
+    }
+}
+
+/// `[checker.title.stamps]` - штамп в рамке (регистрация, «ЗАРЕГИСТРИРОВАНО») на первой странице: Tesseract
+/// склеивает его строки со строками наименования. Рамка - связная область чернил, у которой почти все пиксели
+/// по краям прямоугольника и заполнено не меньше `min_sides` сторон; закрашивается вместе с содержимым.
+/// Только для сравнения наименования: текст страницы в кэше (для суммаризации) не меняется
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct StampSettings
+{
+    pub enabled: bool,
+    /// рамка не меньше, % ширины и высоты страницы: штамп, а не подчеркивание или рамка буквы
+    pub min_width_percent: f32,
+    pub min_height_percent: f32,
+    /// рамка не больше: рамка всей страницы или бланка - не штамп
+    pub max_width_percent: f32,
+    pub max_height_percent: f32,
+    /// доля пикселей рамки у краев прямоугольника, %: у рамки почти все, у таблицы (внутренние линии) меньше
+    pub edge_percent: f32,
+    /// сторона считается есть, если заполнена не меньше, %
+    pub side_fill_percent: f32,
+    /// сколько сторон должно быть (3 - верх штампа бывает оборван)
+    pub min_sides: u8,
+    /// разрывы линии рамки до стольких мм закрываются: тонкая рамка на двухцветной странице - пунктир
+    pub gap_mm: f32,
+}
+
+impl Default for StampSettings
+{
+    fn default() -> Self
+    {
+        Self
+        {
+            enabled: true,
+            min_width_percent: 12.0,
+            min_height_percent: 3.0,
+            max_width_percent: 70.0,
+            max_height_percent: 40.0,
+            edge_percent: 90.0,
+            side_fill_percent: 60.0,
+            min_sides: 3,
+            gap_mm: 0.17,
+        }
     }
 }
 
@@ -359,5 +423,16 @@ impl CheckerSettings
         let [from, to] = self.title.warning_similarity;
         check((0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) && from <= to,
             "checker.title.warning_similarity должен быть [от, до], 0 <= от <= до <= 1");
+        check(self.title.preamble.iter().chain(&self.title.operative).all(|s| !s.trim().is_empty()),
+            "checker.title.preamble и checker.title.operative не должны содержать пустых строк");
+        let stamps = &self.title.stamps;
+        let percent = |v: f32| (0.0..=100.0).contains(&v);
+        check([stamps.min_width_percent, stamps.min_height_percent, stamps.max_width_percent, stamps.max_height_percent].into_iter().all(percent)
+            && stamps.min_width_percent <= stamps.max_width_percent && stamps.min_height_percent <= stamps.max_height_percent,
+            "checker.title.stamps: размеры рамки от 0 до 100%, минимум не больше максимума");
+        check(percent(stamps.edge_percent) && percent(stamps.side_fill_percent), "checker.title.stamps: edge_percent и side_fill_percent от 0 до 100");
+        check((1..=4).contains(&stamps.min_sides), "checker.title.stamps.min_sides должен быть от 1 до 4");
+        check((0.0..=5.0).contains(&stamps.gap_mm), "checker.title.stamps.gap_mm должен быть от 0 до 5");
+        check((0.0..=2.0).contains(&self.title.speck_mm), "checker.title.speck_mm должен быть от 0 до 2");
     }
 }

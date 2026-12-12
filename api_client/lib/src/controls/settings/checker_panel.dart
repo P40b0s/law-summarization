@@ -25,6 +25,18 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
   final _markHeight = TextEditingController();
   final _warningFrom = TextEditingController();
   final _warningTo = TextEditingController();
+  final _preamble = TextEditingController();
+  final _operative = TextEditingController();
+  final _stampMinWidth = TextEditingController();
+  final _stampMinHeight = TextEditingController();
+  final _stampMaxWidth = TextEditingController();
+  final _stampMaxHeight = TextEditingController();
+  final _stampEdge = TextEditingController();
+  final _stampSideFill = TextEditingController();
+  final _stampMinSides = TextEditingController();
+  final _stampGap = TextEditingController();
+  final _speck = TextEditingController();
+  bool _stampsEnabled = true;
   bool _titleEnabled = true;
   bool _secondOpinion = true;
   bool _loaded = false;
@@ -62,6 +74,18 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       _warningTo.text = _number(s.warningTo * 100);
       _titleEnabled = s.titleEnabled;
       _secondOpinion = s.modelSecondOpinion;
+      _preamble.text = s.titlePreamble.join('\n');
+      _operative.text = s.titleOperative.join('\n');
+      _stampsEnabled = s.stampsEnabled;
+      _stampMinWidth.text = _number(s.stampsMinWidthPercent);
+      _stampMinHeight.text = _number(s.stampsMinHeightPercent);
+      _stampMaxWidth.text = _number(s.stampsMaxWidthPercent);
+      _stampMaxHeight.text = _number(s.stampsMaxHeightPercent);
+      _stampEdge.text = _number(s.stampsEdgePercent);
+      _stampSideFill.text = _number(s.stampsSideFillPercent);
+      _stampMinSides.text = '${s.stampsMinSides}';
+      _stampGap.text = _number(s.stampsGapMm);
+      _speck.text = _number(s.speckMm);
       _loaded = true;
     });
   }
@@ -74,6 +98,9 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
   }
 
   static double? _parse(String text) => double.tryParse(text.trim().replaceAll(',', '.'));
+
+  ///строки списка: по одной на строку, пустые пропускаются
+  static List<String> _lines(String text) => text.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
 
   void _save()
   {
@@ -90,6 +117,18 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       warningFrom: _parse(_warningFrom.text)! / 100,
       warningTo: _parse(_warningTo.text)! / 100,
       modelSecondOpinion: _secondOpinion,
+      titlePreamble: _lines(_preamble.text),
+      titleOperative: _lines(_operative.text),
+      stampsEnabled: _stampsEnabled,
+      stampsMinWidthPercent: _parse(_stampMinWidth.text)!,
+      stampsMinHeightPercent: _parse(_stampMinHeight.text)!,
+      stampsMaxWidthPercent: _parse(_stampMaxWidth.text)!,
+      stampsMaxHeightPercent: _parse(_stampMaxHeight.text)!,
+      stampsEdgePercent: _parse(_stampEdge.text)!,
+      stampsSideFillPercent: _parse(_stampSideFill.text)!,
+      stampsMinSides: int.parse(_stampMinSides.text.trim()),
+      stampsGapMm: _parse(_stampGap.text)!,
+      speckMm: _parse(_speck.text)!,
     ));
   }
 
@@ -100,7 +139,9 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
     {
       sub.cancel();
     }
-    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _warningFrom, _warningTo])
+    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _warningFrom, _warningTo,
+      _preamble, _operative, _stampMinWidth, _stampMinHeight, _stampMaxWidth, _stampMaxHeight, _stampEdge, _stampSideFill,
+      _stampMinSides, _stampGap, _speck])
     {
       c.dispose();
     }
@@ -129,6 +170,36 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
     final from = _parse(_warningFrom.text);
     return from != null && _parse(text!)! < from ? 'не меньше нижней границы' : null;
   }
+
+  ///размер рамки: минимум не больше максимума (как на сервере)
+  String? Function(String?) _maxSize(TextEditingController min) => (text)
+  {
+    final error = _double(0, 100)(text);
+    if (error != null) return error;
+    final from = _parse(min.text);
+    return from != null && _parse(text!)! < from ? 'не меньше минимума' : null;
+  };
+
+  ///список по одной записи на строку, пустые строки пропускаются
+  Widget _listField(TextEditingController controller, String label, String help)
+  {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: TextFormField(
+        controller: controller,
+        enabled: !_saving,
+        minLines: 3,
+        maxLines: 8,
+        decoration: InputDecoration(labelText: label, helperText: help, helperMaxLines: 3, alignLabelWithHint: true, border: const OutlineInputBorder()),
+        keyboardType: TextInputType.multiline,
+      ),
+    );
+  }
+
+  Widget _pair(Widget left, Widget right) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [Expanded(child: left), const SizedBox(width: 12), Expanded(child: right)],
+  );
 
   Widget _field(TextEditingController controller, String label, String help, String? Function(String?) validator, {String? suffix})
   {
@@ -194,6 +265,41 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
           subtitle: const Text('Warning решает модель по изображению первой страницы: совпадает - passed, не совпадает - failed'),
           value: _secondOpinion,
           onChanged: _saving ? null : (v) => setState(() => _secondOpinion = v),
+        ),
+        const SettingsSection('Зона наименования'),
+        const Padding(
+          padding: EdgeInsets.only(bottom: 6),
+          child: Text('Наименование ищется вверху страницы: до преамбулы и постановляющей части. Ниже его почти дословно '
+            'повторяют пункт 1 и ссылки на другие акты. Границ на странице нет (законы, договоры) - поиск по всей странице.'),
+        ),
+        _listField(_preamble, 'Начало преамбулы', 'По одному на строку. Строка страницы, начинающаяся так (с учетом регистра), - конец зоны'),
+        _listField(_operative, 'Постановляющая часть', 'По одному слову на строку, без учета регистра, разрядки и переносов'),
+        const SettingsSection('Очистка первой страницы'),
+        _field(_speck, 'Убирать пыль скана до', 'Точки на зашумленных сканах Tesseract читает как «. -. |» внутри строк. '
+          'Точка текста ~0.5 мм. 0 - не убирать', _double(0, 2), suffix: 'мм'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Вырезать штампы в рамке'),
+          subtitle: const Text('Перед распознаванием первой страницы для сравнения наименования: иначе строки штампа '
+            'склеиваются со строками наименования. Текст для суммаризации не меняется'),
+          value: _stampsEnabled,
+          onChanged: _saving ? null : (v) => setState(() => _stampsEnabled = v),
+        ),
+        _pair(
+          _field(_stampMinWidth, 'Рамка: ширина от', 'Меньше - подчеркивание или рамка буквы', _double(0, 100), suffix: '%'),
+          _field(_stampMinHeight, 'Рамка: высота от', '% высоты страницы', _double(0, 100), suffix: '%'),
+        ),
+        _pair(
+          _field(_stampMaxWidth, 'Рамка: ширина до', 'Больше - рамка бланка, не штамп', _maxSize(_stampMinWidth), suffix: '%'),
+          _field(_stampMaxHeight, 'Рамка: высота до', '', _maxSize(_stampMinHeight), suffix: '%'),
+        ),
+        _pair(
+          _field(_stampEdge, 'Пиксели у краев', 'У рамки почти все, у таблицы (внутренние линии) меньше', _double(0, 100), suffix: '%'),
+          _field(_stampSideFill, 'Заполнение стороны', 'Сторона есть, если заполнена не меньше', _double(0, 100), suffix: '%'),
+        ),
+        _pair(
+          _field(_stampMinSides, 'Сторон не меньше', '3 - верх штампа бывает оборван', _int(1, 4)),
+          _field(_stampGap, 'Закрывать разрывы до', 'Тонкая рамка на скане - пунктир. 0 - не закрывать', _double(0, 5), suffix: 'мм'),
         ),
       ],
     );

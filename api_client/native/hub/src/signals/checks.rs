@@ -94,6 +94,21 @@ pub struct CheckerSettings
     /// не ниже - `passed`
     pub warning_to: f32,
     pub model_second_opinion: bool,
+    /// начала преамбулы и слова постановляющей части - границы зоны наименования
+    pub title_preamble: Vec<String>,
+    pub title_operative: Vec<String>,
+    /// штампы в рамке на первой странице (`shared::StampSettings`)
+    pub stamps_enabled: bool,
+    pub stamps_min_width_percent: f32,
+    pub stamps_min_height_percent: f32,
+    pub stamps_max_width_percent: f32,
+    pub stamps_max_height_percent: f32,
+    pub stamps_edge_percent: f32,
+    pub stamps_side_fill_percent: f32,
+    pub stamps_min_sides: u8,
+    pub stamps_gap_mm: f32,
+    /// пыль скана не больше стольких мм убирается, 0 - нет
+    pub speck_mm: f32,
 }
 impl From<shared::CheckerSettings> for CheckerSettings
 {
@@ -112,6 +127,18 @@ impl From<shared::CheckerSettings> for CheckerSettings
             warning_from: title.warning_similarity[0],
             warning_to: title.warning_similarity[1],
             model_second_opinion: title.model_second_opinion,
+            stamps_enabled: title.stamps.enabled,
+            stamps_min_width_percent: title.stamps.min_width_percent,
+            stamps_min_height_percent: title.stamps.min_height_percent,
+            stamps_max_width_percent: title.stamps.max_width_percent,
+            stamps_max_height_percent: title.stamps.max_height_percent,
+            stamps_edge_percent: title.stamps.edge_percent,
+            stamps_side_fill_percent: title.stamps.side_fill_percent,
+            stamps_min_sides: title.stamps.min_sides,
+            stamps_gap_mm: title.stamps.gap_mm,
+            speck_mm: title.speck_mm,
+            title_preamble: title.preamble,
+            title_operative: title.operative,
         }
     }
 }
@@ -135,6 +162,21 @@ impl From<CheckerSettings> for shared::CheckerSettings
                 enabled: value.title_enabled,
                 warning_similarity: [value.warning_from, value.warning_to],
                 model_second_opinion: value.model_second_opinion,
+                preamble: value.title_preamble,
+                operative: value.title_operative,
+                speck_mm: value.speck_mm,
+                stamps: shared::StampSettings
+                {
+                    enabled: value.stamps_enabled,
+                    min_width_percent: value.stamps_min_width_percent,
+                    min_height_percent: value.stamps_min_height_percent,
+                    max_width_percent: value.stamps_max_width_percent,
+                    max_height_percent: value.stamps_max_height_percent,
+                    edge_percent: value.stamps_edge_percent,
+                    side_fill_percent: value.stamps_side_fill_percent,
+                    min_sides: value.stamps_min_sides,
+                    gap_mm: value.stamps_gap_mm,
+                },
             },
         }
     }

@@ -576,10 +576,10 @@ impl SummarizationService
     }
 
     /// Текст страницы с рамками символов (Tesseract, без кэша и без подстраховки моделью) - для подсветки
-    /// отличий на изображении
-    pub async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<ocr_core::PageLayout>
+    /// отличий на изображении. `cleanup` - очистка страницы перед распознаванием (штампы, пыль скана)
+    pub async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: ocr_core::PageCleanup) -> anyhow::Result<ocr_core::PageLayout>
     {
-        self.ocr.layout(pdf, page).await
+        self.ocr.layout(pdf, page, cleanup).await
     }
 
     /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется.

@@ -25,8 +25,8 @@ impl PageModel for RecognizedPages
     {
         self.0.ask_image(&png, prompt, schema, Priority::Low).await
     }
-    async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<PageLayout>
+    async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: checker_core::PageCleanup) -> anyhow::Result<PageLayout>
     {
-        self.0.page_layout(pdf, page).await
+        self.0.page_layout(pdf, page, cleanup).await
     }
 }

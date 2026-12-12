@@ -6,11 +6,13 @@
 
 mod columns;
 mod engine;
+mod frames;
 mod orientation;
 mod pdf;
 mod tesseract;
 
 pub use engine::OcrEngine;
+pub use frames::{FrameSettings, PageCleanup, despeckle, erase_frames};
 pub use orientation::{PageLayout, PageSymbol, Rotation, layout_upright, recognize_upright};
 pub use pdf::{GrayPage, PdfDocument};
 pub use tesseract::{GrayImage, Layout, Recognized, Symbol, Tesseract};

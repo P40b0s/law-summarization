@@ -68,7 +68,7 @@ impl SettingsService
             return Err(SaveError::Invalid(errors));
         }
         self.edit_file(|document| write_checker(document, &settings)).await?;
-        self.checker.set_settings(settings);
+        self.checker.set_settings(settings.clone());
         info!("Параметры проверок сохранены в {}", self.path.display());
         warn_env_overrides("APP_CHECKER__");
         Ok(settings)
@@ -281,11 +281,28 @@ fn write_checker(document: &mut DocumentMut, settings: &CheckerSettings) -> anyh
     set(table_blank, "mark_max_width_percent", float(blank.mark_max_width_percent));
     set(table_blank, "mark_max_height_percent", float(blank.mark_max_height_percent));
     let title = &settings.title;
+    // в inline-таблице `title = { ... }` вложенная таблица тоже inline: обычная `[...]` в ней не записывается
+    let title_inline = checker.get("title").is_some_and(Item::is_inline_table);
     let table_title = table(checker, "title")?;
     set(table_title, "enabled", title.enabled.into());
     let [from, to] = title.warning_similarity;
     set(table_title, "warning_similarity", Value::Array(Array::from_iter([float(from), float(to)])));
     set(table_title, "model_second_opinion", title.model_second_opinion.into());
+    let strings = |items: &[String]| Value::Array(items.iter().map(|s| s.trim()).collect());
+    set(table_title, "preamble", strings(&title.preamble));
+    set(table_title, "operative", strings(&title.operative));
+    set(table_title, "speck_mm", float(title.speck_mm));
+    let stamps = &title.stamps;
+    let table_stamps = if title_inline { inline_table(table_title, "stamps")? } else { table(table_title, "stamps")? };
+    set(table_stamps, "enabled", stamps.enabled.into());
+    set(table_stamps, "min_width_percent", float(stamps.min_width_percent));
+    set(table_stamps, "min_height_percent", float(stamps.min_height_percent));
+    set(table_stamps, "max_width_percent", float(stamps.max_width_percent));
+    set(table_stamps, "max_height_percent", float(stamps.max_height_percent));
+    set(table_stamps, "edge_percent", float(stamps.edge_percent));
+    set(table_stamps, "side_fill_percent", float(stamps.side_fill_percent));
+    set(table_stamps, "min_sides", i64::from(stamps.min_sides).into());
+    set(table_stamps, "gap_mm", float(stamps.gap_mm));
     Ok(())
 }
 
@@ -323,6 +340,15 @@ fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> anyhow::Result<&'a mut
 {
     parent.entry(key)
         .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .with_context(|| format!("`{}` в config.toml не таблица", key))
+}
+
+/// Inline-таблица `key` в inline-таблице `parent`, создается если нет
+fn inline_table<'a>(parent: &'a mut dyn TableLike, key: &str) -> anyhow::Result<&'a mut dyn TableLike>
+{
+    parent.entry(key)
+        .or_insert_with(|| Item::Value(Value::InlineTable(InlineTable::new())))
         .as_table_like_mut()
         .with_context(|| format!("`{}` в config.toml не таблица", key))
 }
@@ -404,6 +430,11 @@ mod tests
         settings.blank_page.mark_max_width_percent = 7.5;
         settings.title.warning_similarity = [0.7, 0.92];
         settings.title.model_second_opinion = false;
+        settings.title.preamble = vec!["В соответствии".to_owned(), "Руководствуясь".to_owned()];
+        settings.title.operative.push("решил".to_owned());
+        settings.title.stamps.min_sides = 4;
+        settings.title.stamps.gap_mm = 0.3;
+        settings.title.speck_mm = 0.4;
         settings
     }
 

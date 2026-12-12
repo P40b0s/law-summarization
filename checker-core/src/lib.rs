@@ -19,7 +19,7 @@ use futures::StreamExt;
 use arc_swap::ArcSwap;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use publication_core::{PdfDownload, PortalService, PublicationDocumentCard};
-pub use ocr_core::{PageLayout, PdfDocument};
+pub use ocr_core::{FrameSettings, PageCleanup, PageLayout, PdfDocument};
 use shared::{CheckReportInfo, CheckReportResponse, DocumentRecheckInfo, ReportStatus, ReportTrigger};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
@@ -77,8 +77,9 @@ pub trait PageModel: Send + Sync + 'static
     /// проверка: документ могли заменить)
     fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, fresh: bool) -> impl Future<Output = anyhow::Result<String>> + Send;
     /// текст страницы с рамками символов (Tesseract, без кэша) - для подсветки отличий на изображении.
-    /// По умолчанию рамок нет: отличия показываются только текстом
-    fn page_layout(&self, _pdf: &PdfDocument, _page: u32) -> impl Future<Output = anyhow::Result<PageLayout>> + Send
+    /// `cleanup` - очистка страницы перед распознаванием (штампы, пыль скана). По умолчанию рамок нет: отличия
+    /// показываются только текстом
+    fn page_layout(&self, _pdf: &PdfDocument, _page: u32, _cleanup: PageCleanup) -> impl Future<Output = anyhow::Result<PageLayout>> + Send
     {
         async { Err(anyhow::anyhow!("рамки символов не поддерживаются")) }
     }
@@ -243,7 +244,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     /// проверяется сейчас, досчитывается со старыми
     pub fn set_settings(&self, settings: shared::CheckerSettings)
     {
-        self.configuration.rcu(|current| current.with_settings(settings));
+        self.configuration.rcu(|current| current.with_settings(&settings));
         info!("Параметры проверок изменены: {:?}", settings);
     }
 

@@ -81,10 +81,14 @@ class MyApp extends StatelessWidget
                       tooltip: currentMode.isDark ? 'Светлая тема' : 'Темная тема',
                       onPressed: () => context.appServices.uiSettingsService.toggleTheme(),
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.settings),
-                      tooltip: 'Настройки',
-                      onPressed: () => showSettingsDialog(context),
+                    //context из MyApp.build выше MaterialApp - в нем нет Navigator, showDialog упадет.
+                    //Builder дает context внутри home
+                    Builder(
+                      builder: (context) => IconButton(
+                        icon: const Icon(Icons.settings),
+                        tooltip: 'Настройки',
+                        onPressed: () => showSettingsDialog(context),
+                      ),
                     ),
                     //Это второй способ использовать провайдера из error_service
                     //точно так же можно добавить других провайдеров и использовать их в виджетах

@@ -8,7 +8,7 @@ use anyhow::{Context, anyhow};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::{GrayPage, PageLayout, PdfDocument, Rotation, Tesseract, layout_upright, recognize_upright};
+use crate::{GrayPage, PageCleanup, PageLayout, PdfDocument, Rotation, Tesseract, layout_upright, recognize_upright};
 
 /// разрешение отрисовки страниц: Tesseract рассчитан на 300 dpi, сканы портала в основном такие
 const OCR_DPI: u32 = 300;
@@ -24,7 +24,8 @@ struct Job
 enum Respond
 {
     Text(oneshot::Sender<anyhow::Result<String>>),
-    Layout(oneshot::Sender<anyhow::Result<PageLayout>>),
+    /// `cleanup` - очистка страницы перед распознаванием
+    Layout(oneshot::Sender<anyhow::Result<PageLayout>>, PageCleanup),
 }
 
 /// Распознавание страниц PDF. Клонирование дешевое, все клоны работают с одним пулом.
@@ -69,11 +70,12 @@ impl OcrEngine
         result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
     }
 
-    /// Текст страницы с рамками символов (в долях страницы) - для подсветки отличий на изображении
-    pub async fn layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<PageLayout>
+    /// Текст страницы с рамками символов (в долях страницы) - для подсветки отличий на изображении.
+    /// `cleanup` - очистка перед распознаванием (штампы, пыль скана), рамки символов остаются в координатах страницы
+    pub async fn layout(&self, pdf: &PdfDocument, page: u32, cleanup: PageCleanup) -> anyhow::Result<PageLayout>
     {
         let (respond, result) = oneshot::channel();
-        self.send(pdf, page, Respond::Layout(respond))?;
+        self.send(pdf, page, Respond::Layout(respond, cleanup))?;
         result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
     }
 
@@ -109,7 +111,19 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>)
                 });
                 let _ = respond.send(result);
             }
-            Respond::Layout(respond) => { let _ = respond.send(guarded(&mut tesseract, &job.pdf, job.page, layout_upright)); }
+            Respond::Layout(respond, cleanup) =>
+            {
+                let result = guarded(&mut tesseract, &job.pdf, job.page, |t, image|
+                {
+                    let (frames, specks) = cleanup.apply(image);
+                    if frames > 0 || specks > 0
+                    {
+                        debug!("Страница {}: вырезано штампов в рамке {}, убрано пикселей пыли {}", job.page, frames, specks);
+                    }
+                    layout_upright(t, image)
+                });
+                let _ = respond.send(result);
+            }
         }
     }
 }
@@ -117,17 +131,17 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>)
 /// Отрисовка страницы и распознавание `work` экземпляром потока (создается при первой странице).
 /// Паника в Tesseract или hayro не убивает поток пула: задача получает ошибку, экземпляр пересоздается
 fn guarded<T>(tesseract: &mut Option<Tesseract>, pdf: &PdfDocument, page: u32,
-    work: impl FnOnce(&mut Tesseract, &GrayPage) -> anyhow::Result<T>) -> anyhow::Result<T>
+    work: impl FnOnce(&mut Tesseract, &mut GrayPage) -> anyhow::Result<T>) -> anyhow::Result<T>
 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
     {
-        let image = pdf.render_gray(page, OCR_DPI)?;
+        let mut image = pdf.render_gray(page, OCR_DPI)?;
         let instance = match tesseract
         {
             Some(t) => t,
             None => tesseract.insert(Tesseract::new()?),
         };
-        work(instance, &image)
+        work(instance, &mut image)
     }))
     .unwrap_or_else(|_|
     {
@@ -168,9 +182,9 @@ mod tests
         assert!(engine.recognize(&ccitt, 5).await.is_err());
         assert!(engine.recognize(&ccitt, 1).await.is_ok());
         // рамки символов: тот же текст, рамки в долях страницы
-        let layout = engine.layout(&ccitt, 1).await.unwrap();
+        let layout = engine.layout(&ccitt, 1, PageCleanup::default()).await.unwrap();
         assert_eq!(words(&layout.text), a);
         assert!(layout.symbols.iter().all(|s| s.rect.iter().all(|v| (0.0..=1.0).contains(v)) && s.rect[0] < s.rect[2]));
-        assert!(engine.layout(&ccitt, 5).await.is_err());
+        assert!(engine.layout(&ccitt, 5, PageCleanup::default()).await.is_err());
     }
 }

@@ -37,9 +37,10 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
         Err(e) => return Outcome::new(CheckKind::Title, CheckStatus::Error, Some(format!("Не удалось распознать первую страницу: {:#}", e)), None),
     };
     let expected = Normalized::new(title);
+    let zone = TitleZone::new(cfg);
     let mut page = Normalized::new(&raw_page);
     let [fail_below, pass_from] = cfg.warning_similarity;
-    let mut found = find(&expected.chars, &page.chars, fail_below);
+    let mut found = locate(&expected, &page, &raw_page, &zone, fail_below);
     // наименование не найдено в тексте из кэша - распознается заново: в кэше бывает текст, распознанный
     // суммаризацией сразу после публикации (на портале потом заменили файл) или испорченный ответ модели.
     // Повторная проверка вручную (без кэша) таких находила на 100%
@@ -51,7 +52,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
             Ok(text) =>
             {
                 let again = Normalized::new(&text);
-                let retry = find(&expected.chars, &again.chars, fail_below);
+                let retry = locate(&expected, &again, &text, &zone, fail_below);
                 warn!("Документ {}: наименование в кэшированном тексте первой страницы совпадает на {:.1}%, после повторного \
                     распознавания на {:.1}%. Текст из кэша ({} символов): {:?}", card.eo_number, found.similarity * 100.0,
                     retry.similarity * 100.0, raw_page.chars().count(), raw_page.chars().take(300).collect::<String>());
@@ -63,9 +64,9 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     // результат смотрит оператор: рамки символов для подсветки отличий, и заодно - текст по колонкам
     let rects = if found.similarity < pass_from
     {
-        match page_layout(model, card, pdf).await
+        match page_layout(model, card, pdf, cfg).await
         {
-            Some(layout) => match by_columns(&layout, &expected, fail_below).filter(|(_, _, f)| f.similarity > found.similarity)
+            Some(layout) => match by_columns(&layout, &expected, &zone, fail_below).filter(|(_, _, f)| f.similarity > found.similarity)
             {
                 // штамп рядом с наименованием: текст по колонкам, наименование без вклеенного штампа
                 Some((ordered, normalized, better)) =>
@@ -89,7 +90,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
                         // текст из кэша распознан не этой раскладкой: моделью (до перехода на Tesseract или
                         // подстраховка страницы) - рамки к нему не подходят. Сравнение - по свежему тексту
                         // Tesseract, если наименование в нем находится не хуже
-                        let fresh = find(&expected.chars, &normalized.chars, fail_below);
+                        let fresh = locate(&expected, &normalized, &layout.text, &zone, fail_below);
                         if fresh.similarity >= found.similarity
                         {
                             info!("Документ {}: текст первой страницы из кэша не совпал с раскладкой Tesseract, наименование \
@@ -586,20 +587,98 @@ struct PageRects
 }
 
 /// Рамки символов первой страницы - от распознавания Tesseract. Без них отличия показываются без подсветки
-async fn page_layout<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument) -> Option<PageLayout>
+async fn page_layout<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument, cfg: &TitleConfiguration) -> Option<PageLayout>
 {
-    model.page_layout(pdf, 1).await
+    model.page_layout(pdf, 1, cleanup(cfg)).await
         .inspect_err(|e| warn!("Документ {}: рамки символов первой страницы не получены: {:#}", card.eo_number, e))
         .ok()
 }
 
+/// Очистка первой страницы перед распознаванием: штампы в рамке (`[checker.title.stamps]`) и пыль скана (`speck_mm`)
+fn cleanup(cfg: &TitleConfiguration) -> crate::PageCleanup
+{
+    crate::PageCleanup { frames: frame_settings(cfg), speck_inch: cfg.speck_mm / 25.4 }
+}
+
+/// Штампы в рамке на первой странице (`[checker.title.stamps]`), выключены - `None`
+fn frame_settings(cfg: &TitleConfiguration) -> Option<crate::FrameSettings>
+{
+    let s = &cfg.stamps;
+    s.enabled.then(|| crate::FrameSettings
+    {
+        min_size: [s.min_width_percent / 100.0, s.min_height_percent / 100.0],
+        max_size: [s.max_width_percent / 100.0, s.max_height_percent / 100.0],
+        edge_share: s.edge_percent / 100.0,
+        side_fill: s.side_fill_percent / 100.0,
+        min_sides: s.min_sides,
+        gap_inch: s.gap_mm / 25.4,
+    })
+}
+
 /// Наименование в тексте страницы по колонкам ([`PageLayout::reading_order`]); колонок нет - `None`
-fn by_columns(layout: &PageLayout, expected: &Normalized, acceptable: f32) -> Option<(PageLayout, Normalized, Found)>
+fn by_columns(layout: &PageLayout, expected: &Normalized, zone: &TitleZone, acceptable: f32) -> Option<(PageLayout, Normalized, Found)>
 {
     let ordered = layout.reading_order()?;
     let normalized = Normalized::new(&ordered.text);
-    let found = find(&expected.chars, &normalized.chars, acceptable);
+    let found = locate(expected, &normalized, &ordered.text, zone, acceptable);
     Some((ordered, normalized, found))
+}
+
+/// Границы зоны наименования из настроек ([`TitleConfiguration::preamble`], [`TitleConfiguration::operative`])
+struct TitleZone<'a>
+{
+    /// начало преамбулы с новой строки, с учетом регистра: строка наименования с таких слов не начинается
+    /// (перенос внутри наименования - со строчной)
+    preamble: &'a [String],
+    /// постановляющая часть, нормализованная: без пробелов, разрядка `П Р И К А З Ы В А Ю` и переносы слитно
+    operative: Vec<Vec<char>>,
+}
+
+impl<'a> TitleZone<'a>
+{
+    fn new(cfg: &'a TitleConfiguration) -> Self
+    {
+        let operative = cfg.operative.iter().map(|w| Normalized::new(w).chars).filter(|w| !w.is_empty()).collect();
+        Self { preamble: &cfg.preamble, operative }
+    }
+
+    /// Конец зоны наименования в символах `page`: начало преамбулы или постановляющей части, нет их - вся страница
+    fn end(&self, page: &Normalized, raw: &str) -> usize
+    {
+        let mut line_start = 0;
+        let preamble = raw.split_inclusive('\n')
+            .find_map(|line|
+            {
+                let start = line_start;
+                line_start += line.len();
+                // markdown распознавания моделью: `**В соответствии`
+                let text = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+                self.preamble.iter().any(|p| text.starts_with(p.trim())).then_some(start + (line.len() - text.len()))
+            })
+            .map(|byte| page.offsets.partition_point(|&o| o < byte));
+        let operative = self.operative.iter()
+            .filter_map(|word| page.chars.windows(word.len()).position(|w| w == word.as_slice()))
+            .min();
+        preamble.into_iter().chain(operative).min().unwrap_or(page.chars.len())
+    }
+}
+
+/// Наименование на странице. Оно всегда вверху: после органа, вида документа, даты и номера (бывает - рядом
+/// со штампом регистрации), до преамбулы и постановляющей части. Ниже его повторяет текст: «1. Внести в приказ ...»,
+/// «Признать утратившим силу ...», ссылки преамбулы на другие акты. Испорченное распознаванием наименование
+/// (выпала строка, вклеен штамп) совпадает хуже повтора - поэтому ищется только в зоне наименования, лучшее
+/// совпадение в ней: худшее совпадение там, где наименование действительно напечатано, честнее хорошего с
+/// чужим текстом, и модель с оператором смотрят на нужное место.
+/// Зона не найдена (законы, договоры без преамбулы) или в ней наименованию не уместиться - вся страница, [`find`]
+fn locate(expected: &Normalized, page: &Normalized, raw: &str, zone: &TitleZone, acceptable: f32) -> Found
+{
+    let end = zone.end(page, raw);
+    if (end as f32) < expected.chars.len() as f32 * acceptable
+    {
+        return find(&expected.chars, &page.chars, acceptable);
+    }
+    // точное совпадение - первое, иначе лучшее в зоне
+    find(&expected.chars, &page.chars[..end], 1.0)
 }
 
 impl PageRects
@@ -1151,9 +1230,11 @@ mod tests
         {
             anyhow::bail!("без модели")
         }
-        async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+        async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: crate::PageCleanup) -> anyhow::Result<crate::PageLayout>
         {
-            ocr_core::layout_upright(&mut ocr_core::Tesseract::new()?, &pdf.render_gray(page, 300)?)
+            let mut image = pdf.render_gray(page, 300)?;
+            cleanup.apply(&mut image);
+            ocr_core::layout_upright(&mut ocr_core::Tesseract::new()?, &image)
         }
     }
 
@@ -1170,9 +1251,9 @@ mod tests
         {
             anyhow::bail!("без модели")
         }
-        async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+        async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: crate::PageCleanup) -> anyhow::Result<crate::PageLayout>
         {
-            TesseractPages.page_layout(pdf, page).await
+            TesseractPages.page_layout(pdf, page, cleanup).await
         }
     }
 
@@ -1223,9 +1304,9 @@ mod tests
             {
                 TesseractPages.page_text(card, pdf, page, fresh).await
             }
-            async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+            async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: crate::PageCleanup) -> anyhow::Result<crate::PageLayout>
             {
-                TesseractPages.page_layout(pdf, page).await
+                TesseractPages.page_layout(pdf, page, cleanup).await
             }
             async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
             {
@@ -1284,9 +1365,9 @@ mod tests
             {
                 Ok(self.inject(TesseractPages.page_text(card, pdf, page, fresh).await?))
             }
-            async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+            async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: crate::PageCleanup) -> anyhow::Result<crate::PageLayout>
             {
-                let mut layout = TesseractPages.page_layout(pdf, page).await?;
+                let mut layout = TesseractPages.page_layout(pdf, page, cleanup).await?;
                 layout.text = self.inject(std::mem::take(&mut layout.text));
                 Ok(layout)
             }
@@ -1379,11 +1460,11 @@ mod tests
             let pdf = PdfDocument::open(data).unwrap();
             let outcome = run(&TesseractPages, &card, &pdf, &cfg, true).await;
             // текст по колонкам (штамп рядом с наименованием): сколько было бы без них
-            if let (Some(title), Ok(layout)) = (title(&card.complex_name), TesseractPages.page_layout(&pdf, 1).await)
+            if let (Some(title), Ok(layout)) = (title(&card.complex_name), TesseractPages.page_layout(&pdf, 1, cleanup(&cfg)).await)
             {
                 let expected = Normalized::new(title);
                 let plain = find(&expected.chars, &Normalized::new(&layout.text).chars, cfg.warning_similarity[0]).similarity;
-                let columns = by_columns(&layout, &expected, cfg.warning_similarity[0]).map(|(_, _, f)| f.similarity);
+                let columns = by_columns(&layout, &expected, &TitleZone::new(&cfg), cfg.warning_similarity[0]).map(|(_, _, f)| f.similarity);
                 println!("{eo}: по строкам {plain:.4}, по колонкам {columns:?}");
             }
             let detail = match &outcome.details
@@ -1436,5 +1517,32 @@ mod tests
             let outcome = run(&texts, &card, &pdf(), &cfg, false).await;
             println!("{} {:?} {:?} {:?}\n  {}", card.eo_number, outcome.status, outcome.message, outcome.details, card.complex_name.lines().next().unwrap_or(""));
         }
+    }
+
+    /// Испорченное распознаванием наименование вверху, а ниже его почти дословно повторяют пункт 1 и ссылка
+    /// преамбулы: сравнивается то, что вверху
+    #[test]
+    fn title_is_searched_above_preamble()
+    {
+        let title = "О признании утратившим силу приказа Министерства природных ресурсов и экологии Чувашской Республики от 11 апреля 2019 г. № 276";
+        let raw = "МИНИСТЕРСТВО ПРИРОДНЫХ РЕСУРСОВ\nП Р И К А З\nО признании утратившим силу ЗАРЕГИСТРИРОВАНО\nприказа Министерства природных\n\
+            ресурсов и экологии Чувашской\nРеспублики от 11 апреля 2019 г.\n\
+            В связи с изданием приказа «О признании утратившим силу приказа Министерства природных ресурсов и экологии \
+            Российской Федерации от 12 июля 2017 г. № 403», п р и к а з ы в а ю:\n\
+            1. Признать утратившим силу приказ Министерства природных ресурсов и экологии Чувашской Республики от 11 апреля 2019 г. № 276";
+        let (expected, page) = (Normalized::new(title), Normalized::new(raw));
+        let cfg = TitleConfiguration::default();
+        let zone = TitleZone::new(&cfg);
+        let found = locate(&expected, &page, raw, &zone, 0.75);
+        let text: String = page.chars[found.start..found.end].iter().collect();
+        assert!(text.starts_with("опризнании") && text.ends_with("2019г"), "{text}");
+        // слова границ зоны - из настроек: без них зоны нет, берется повтор в пункте 1
+        let empty = TitleConfiguration { preamble: Vec::new(), operative: Vec::new(), ..TitleConfiguration::default() };
+        let found = locate(&expected, &page, raw, &TitleZone::new(&empty), 0.75);
+        assert!(page.chars[found.start..found.end].starts_with(&['1']), "{found:?}");
+        // без преамбулы и постановляющей части - вся страница, первое приемлемое совпадение
+        let law = "ЗАКОН\nО признании утратившим силу приказа Министерства природных ресурсов и экологии Чувашской Республики от 11 апреля 2019 г. № 276\nСтатья 1";
+        let page = Normalized::new(law);
+        assert_eq!(locate(&expected, &page, law, &zone, 0.75).similarity, 1.0);
     }
 }
