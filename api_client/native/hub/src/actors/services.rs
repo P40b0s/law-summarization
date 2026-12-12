@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{DocumentTypesRequest, DocumentTypesResponse, SaveSignatoriesRequest, SignatoriesRequest, SignatoriesResponse, SignatoryDirectoryRequest, SignatoryDirectoryResponse, CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, VerifyDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest, SaveUiSettingsRequest, PromptsRequest, PromptsResponse, SavePromptsRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{DocumentTypesRequest, DocumentTypesResponse, SaveSignatoriesRequest, SignatoriesRequest, SignatoriesResponse, SignatoryDirectoryRequest, SignatoryDirectoryResponse, CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, VerifyDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest, PromptsRequest, PromptsResponse, SavePromptsRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -39,7 +39,6 @@ impl ServicesActor
     owned_tasks.spawn(Self::listen::<DocumentTypesRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<CheckerSettingsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<SaveCheckerSettingsRequest>(self_addr.clone()));
-    owned_tasks.spawn(Self::listen::<SaveUiSettingsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<PromptsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<SavePromptsRequest>(self_addr.clone()));
     let events_client = Arc::clone(&client);
@@ -347,18 +346,6 @@ impl Notifiable<SavePromptsRequest> for ServicesActor
 
 /// Запись в файл прямо в обработчике, без отдельной задачи: актор обрабатывает сообщения по очереди,
 /// поэтому быстрые переключения не пишут файл одновременно и последнее изменение остается последним
-#[async_trait]
-impl Notifiable<SaveUiSettingsRequest> for ServicesActor
-{
-  async fn notify(&mut self, msg: SaveUiSettingsRequest, _: &Context<Self>)
-  {
-    if let Err(e) = crate::configuration::save_ui(msg.settings.into()).await
-    {
-      send_error(e);
-    }
-  }
-}
-
 #[async_trait]
 impl Notifiable<SignatoriesRequest> for ServicesActor
 {

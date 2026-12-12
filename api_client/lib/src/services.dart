@@ -8,6 +8,7 @@ import 'package:api_client/src/services/health_service.dart';
 import 'package:api_client/src/services/image_viewer_service.dart';
 import 'package:api_client/src/services/task_progress_service.dart';
 import 'package:api_client/src/services/ui_settings_service.dart';
+import 'package:api_client/src/services/update_service.dart';
 import 'package:flutter/material.dart';
 
 class EventBus
@@ -30,6 +31,7 @@ class AppServices
   late TaskProgressService taskProgressService;
   late ChecksService checksService;
   late UiSettingsService uiSettingsService;
+  late UpdateService updateService;
   AppServices._()
   {
     errorService = ErrorService();
@@ -40,6 +42,7 @@ class AppServices
     imageViewerService = ImageViewerService(eventBus: eventBus, errorService: errorService);
     healthService = HealthService();
     taskProgressService = TaskProgressService();
+    updateService = UpdateService();
     checksService = ChecksService(
       errorService: errorService,
       viewer: ImageViewerService(eventBus: eventBus, errorService: errorService, followDocuments: false),
@@ -60,6 +63,7 @@ class AppServices
     await healthService.dispose();
     await checksService.viewer.dispose();
     await checksService.dispose();
+    await updateService.dispose();
     
   }
 }

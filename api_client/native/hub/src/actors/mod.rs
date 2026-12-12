@@ -21,7 +21,8 @@ pub async fn create_actors()
     // Actors keep ownership of their state and run in their own loops,
     // handling messages from other actors or external sources,
     // such as websockets or timers.
-    // Create actor contexts.
+    // до загрузки конфигурации: неверный адрес сервера исправляется из настроек клиента
+    spawn(crate::client_settings::run());
     let cfg = match Configuration::new()
     {
         Ok((cfg, warnings)) =>
@@ -45,4 +46,5 @@ pub async fn create_actors()
     let service_addr = service_context.address();
     let service_actor = services::ServicesActor::new(service_addr, cfg.clone());
     spawn(service_context.run(service_actor));
+    spawn(crate::updater::run(cfg));
 }

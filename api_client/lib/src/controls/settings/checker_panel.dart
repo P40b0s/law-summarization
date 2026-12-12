@@ -1,20 +1,19 @@
 import 'dart:async';
 import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/controls/settings/settings_panel.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
 
-///Подбираемые параметры проверок: применяются на сервере без перезапуска и сохраняются в config.toml
-Future<void> showCheckerSettings(BuildContext context) =>
-  showDialog(context: context, barrierDismissible: false, builder: (_) => const _SettingsDialog());
-
-class _SettingsDialog extends StatefulWidget
+///Вкладка «Проверки» окна настроек: подбираемые параметры проверок, применяются на сервере без перезапуска
+///и сохраняются в config.toml сервера
+class CheckerSettingsPanel extends StatefulWidget
 {
-  const _SettingsDialog();
+  const CheckerSettingsPanel({super.key});
   @override
-  State<_SettingsDialog> createState() => _SettingsDialogState();
+  State<CheckerSettingsPanel> createState() => _CheckerSettingsPanelState();
 }
 
-class _SettingsDialogState extends State<_SettingsDialog>
+class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with AutomaticKeepAliveClientMixin
 {
   final _form = GlobalKey<FormState>();
   final List<StreamSubscription> _subs = [];
@@ -47,7 +46,7 @@ class _SettingsDialogState extends State<_SettingsDialog>
     if (response.saved)
     {
       context.appServices.checksService.settingsSaved();
-      Navigator.pop(context);
+      setState(() => _saving = false);
       return;
     }
     final s = response.settings;
@@ -146,79 +145,55 @@ class _SettingsDialogState extends State<_SettingsDialog>
     );
   }
 
-  Widget _section(String title)
-  {
-    return Padding(
-      padding: const EdgeInsets.only(top: 16, bottom: 4),
-      child: Text(title, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-    );
-  }
+  @override
+  bool get wantKeepAlive => true;
 
   @override
   Widget build(BuildContext context)
   {
-    return AlertDialog(
-      title: const Text('Параметры проверок'),
-      content: SizedBox(
-        width: 560,
-        child: !_loaded
-          ? const SizedBox(height: 120, child: Center(child: CircularProgressIndicator()))
-          : Form(
-              key: _form,
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('Применяются со следующего документа без перезапуска сервиса и сохраняются в config.toml. '
-                      'Готовые отчеты не пересчитываются: чтобы увидеть результат, проверьте период заново или документ повторно.'),
-                    _section('Пустые страницы'),
-                    _field(_maxPdfMb, 'Максимум PDF, МБ', 'PDF документа больше не скачивается: проверки документа завершаются ошибкой', _int(1, 100000)),
-                    _field(_inkThreshold, 'Порог чернил', 'Пиксель темнее (яркость 0-255) считается текстом', _int(1, 255)),
-                    _field(_minInkRatio, 'Минимальная доля чернил', 'Страница пустая, если доля темных пикселей меньше (0.0002 = 0.02% площади)', _double(0, 1, maxExclusive: true)),
-                    _field(_margin, 'Поля страницы', 'Края, которые не учитываются: номер страницы, следы сканирования', _int(0, 49), suffix: '%'),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(child: _field(_markWidth, 'Отметка: ширина', 'Все темные пиксели в рамке не больше - страница пустая (только номер). 0 - выключено', _double(0, 100), suffix: '%')),
-                        const SizedBox(width: 12),
-                        Expanded(child: _field(_markHeight, 'Отметка: высота', '', _double(0, 100), suffix: '%')),
-                      ],
-                    ),
-                    _section('Наименование'),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Проверять наименование'),
-                      value: _titleEnabled,
-                      onChanged: _saving ? null : (v) => setState(() => _titleEnabled = v),
-                    ),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(child: _field(_warningFrom, 'Warning от', 'Совпадение ниже - failed', _double(0, 100), suffix: '%')),
-                        const SizedBox(width: 12),
-                        Expanded(child: _field(_warningTo, 'Warning до', 'Совпадение не ниже - passed', _warningToValidator, suffix: '%')),
-                      ],
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Второе мнение модели'),
-                      subtitle: const Text('Warning решает модель по изображению первой страницы: совпадает - passed, не совпадает - failed'),
-                      value: _secondOpinion,
-                      onChanged: _saving ? null : (v) => setState(() => _secondOpinion = v),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-      ),
-      actions: [
-        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Отмена')),
-        FilledButton.icon(
-          icon: _saving
-            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-            : const Icon(Icons.save),
-          label: const Text('Сохранить'),
-          onPressed: _loaded && !_saving ? _save : null,
+    super.build(context);
+    return SettingsPanelLayout(
+      loaded: _loaded,
+      saving: _saving,
+      form: _form,
+      onSave: _save,
+      intro: 'Применяются со следующего документа без перезапуска сервиса и сохраняются в config.toml сервера. '
+        'Готовые отчеты не пересчитываются: чтобы увидеть результат, проверьте период заново или документ повторно.',
+      children: [
+        const SettingsSection('Пустые страницы'),
+        _field(_maxPdfMb, 'Максимум PDF, МБ', 'PDF документа больше не скачивается: проверки документа завершаются ошибкой', _int(1, 100000)),
+        _field(_inkThreshold, 'Порог чернил', 'Пиксель темнее (яркость 0-255) считается текстом', _int(1, 255)),
+        _field(_minInkRatio, 'Минимальная доля чернил', 'Страница пустая, если доля темных пикселей меньше (0.0002 = 0.02% площади)', _double(0, 1, maxExclusive: true)),
+        _field(_margin, 'Поля страницы', 'Края, которые не учитываются: номер страницы, следы сканирования', _int(0, 49), suffix: '%'),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: _field(_markWidth, 'Отметка: ширина', 'Все темные пиксели в рамке не больше - страница пустая (только номер). 0 - выключено', _double(0, 100), suffix: '%')),
+            const SizedBox(width: 12),
+            Expanded(child: _field(_markHeight, 'Отметка: высота', '', _double(0, 100), suffix: '%')),
+          ],
+        ),
+        const SettingsSection('Наименование'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Проверять наименование'),
+          value: _titleEnabled,
+          onChanged: _saving ? null : (v) => setState(() => _titleEnabled = v),
+        ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: _field(_warningFrom, 'Warning от', 'Совпадение ниже - failed', _double(0, 100), suffix: '%')),
+            const SizedBox(width: 12),
+            Expanded(child: _field(_warningTo, 'Warning до', 'Совпадение не ниже - passed', _warningToValidator, suffix: '%')),
+          ],
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Второе мнение модели'),
+          subtitle: const Text('Warning решает модель по изображению первой страницы: совпадает - passed, не совпадает - failed'),
+          value: _secondOpinion,
+          onChanged: _saving ? null : (v) => setState(() => _secondOpinion = v),
         ),
       ],
     );

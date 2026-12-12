@@ -1,5 +1,4 @@
 import 'package:api_client/src/bindings/bindings.dart';
-import 'package:api_client/src/controls/prompts_dialog.dart';
 import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
@@ -167,11 +166,6 @@ class _DocumentsListState extends State<DocumentsList>
                     tooltip: 'Подписанты для суммаризации',
                     icon: const Icon(Icons.account_balance),
                     onPressed: () => showSignatoriesDialog(context),
-                  ),
-                  IconButton(
-                    tooltip: 'Промпты суммаризации',
-                    icon: const Icon(Icons.edit_note),
-                    onPressed: () => showPromptsDialog(context),
                   ),
                 ],
               ),

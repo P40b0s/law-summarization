@@ -36,6 +36,7 @@ utilites = { git = "https://github.com/P40b0s/help_utilites.git", package = "uti
 shared ={ path = "../../../shared"}
 serde_ignored = "0.1.14"
 toml_edit = "0.22"
+velopack = "=1.2.161"
 
 # Uncomment below to target the web.
 # tokio_with_wasm = { version = "0.8.5", features = ["rt", "macros", "time"] }

@@ -38,6 +38,6 @@ async fn main() -> anyhow::Result<()>
     let app_state = AppState { summarization_service, publication_service, checker_service, settings_service, gpu };
     info!("Апи сервера доступно на {}", &addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(Arc::new(app_state)).into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(listener, router(Arc::new(app_state), &configuration.client.releases_dir).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }

@@ -1,5 +1,8 @@
 # Сборка релиза v<версия>: Flutter-клиент под Windows и сервер под Linux (РОСА и любые другие дистрибутивы).
-# Версия берется из [package] version корневого Cargo.toml.
+# Версия берется из [package] version корневого Cargo.toml, она же - версия клиента для автообновления.
+# Клиент упаковывается Velopack (vpk): пакет обновления кладется в архив сервера (client_releases/) - после
+# копирования каталога сервера клиенты сами находят обновление (/client/updates/). В релизе - установщик клиента
+# (LawClient-win-Setup.exe, ставится для пользователя без прав администратора) и portable-архив.
 # - пуш в master с изменением Cargo.toml: если релиза v<версия> еще нет - сборка и создание релиза
 # - ручной запуск (Actions -> Release -> Run workflow): пересборка текущей версии и замена архивов в ее релизе
 name: Release
@@ -16,6 +19,8 @@ permissions:
 env:
   FLUTTER_VERSION: "3.47.7"
   RINF_CLI_VERSION: "8.11.0"
+  # совпадает с версией крейта velopack в api_client/native/hub/Cargo.toml
+  VPK_VERSION: "1.2.161"
 
 jobs:
   # дешевая проверка на Linux, чтобы не запускать сборки когда версия не менялась
@@ -102,6 +107,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # в образе windows-latest с декабря 2026 нет unzip, а flutter-action распаковывает им SDK:
+      # "setup.sh: unzip: command not found", exit 127 (subosito/flutter-action#408). Убрать, когда исправят
+      - name: Install unzip
+        shell: pwsh
+        run: choco install unzip -y --no-progress
+
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -138,23 +149,34 @@ jobs:
       - name: Build
         run: flutter build windows --release --build-name ${{ env.VERSION }} --build-number ${{ github.run_number }}
 
-      # конфиг рядом с exe: клиент читает config.toml из рабочей директории
+      # config.toml из пакета: у установленного клиента лежит в current\ и заменяется при обновлении,
+      # пользователь меняет адрес в config.toml корня установки (%LOCALAPPDATA%\LawClient\), он перекрывает этот.
+      # Адрес по умолчанию - переменная репозитория CLIENT_SERVER_URL (Settings -> Variables)
       - name: Add client config
         shell: pwsh
+        env:
+          SERVER_URL: ${{ vars.CLIENT_SERVER_URL || 'http://127.0.0.1:8081' }}
         run: |
           @"
-          # адрес сервера суммаризации
-          server_url = "http://127.0.0.1:8081"
+          # адрес сервера суммаризации. Из пакета релиза, заменяется при обновлении: свой адрес и настройки -
+          # в %LOCALAPPDATA%\LawClient\config.toml (для portable - config.toml рядом с Update.exe)
+          server_url = "$env:SERVER_URL"
           "@ | Set-Content -Encoding utf8 build/windows/x64/runner/Release/config.toml
 
-      - name: Package
+      # client_releases/: releases.win.json + полный пакет (*-full.nupkg), установщик и portable-архив.
+      # Delta-пакеты не собираются: для них нужен предыдущий релиз, а полный пакет по локальной сети - десятки МБ
+      - name: Package (Velopack)
         shell: pwsh
-        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath law-summarization-client-windows-${{ env.VERSION }}.zip
+        run: |
+          dotnet tool install -g vpk --version $env:VPK_VERSION
+          vpk pack --packId LawClient --packVersion $env:VERSION --packDir build/windows/x64/runner/Release `
+            --mainExe api_client.exe --packTitle "Сервис суммаризации" --delta None --outputDir client_releases
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack завершился с ошибкой" }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-client
-          path: api_client/law-summarization-client-windows-${{ env.VERSION }}.zip
+          name: client-releases
+          path: api_client/client_releases/
           retention-days: 30
 
   # один шаг публикации после обеих сборок: параллельное создание одного релиза могло бы конфликтовать
@@ -167,7 +189,18 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          merge-multiple: true
+
+      # пакет обновления клиента - в архив сервера: каталог сервера копируется целиком
+      - name: Add client updates to server archive
+        run: |
+          dir="law-summarization-server-$VERSION"
+          tar xzf "dist/server-linux/$dir-linux-x86_64.tar.gz"
+          mkdir "$dir/client_releases"
+          cp dist/client-releases/releases.win.json dist/client-releases/*-full.nupkg dist/client-releases/LawClient-win-Setup.exe "$dir/client_releases/"
+          mkdir out
+          tar czf "out/$dir-linux-x86_64.tar.gz" "$dir"
+          cp dist/client-releases/LawClient-win-Setup.exe "out/law-summarization-client-$VERSION-Setup.exe"
+          cp dist/client-releases/LawClient-win-Portable.zip "out/law-summarization-client-$VERSION-portable.zip"
 
       # создает тег v<версия> на текущем коммите и релиз, при повторном запуске заменяет архивы
       - name: Publish release
@@ -176,5 +209,5 @@ jobs:
           tag_name: v${{ env.VERSION }}
           name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
-          files: dist/*
+          files: out/*
           overwrite_files: true

@@ -10,6 +10,9 @@ document_*_page_*.png
 document_*_page_*.md
 document_*_summarization.md
 
+# релизы клиента (vpk pack)
+/client_releases
+
 # локальные настройки и логи
 .env
 *.log

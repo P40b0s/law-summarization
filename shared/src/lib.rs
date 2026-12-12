@@ -63,6 +63,9 @@ pub mod routes
     /// со следующего запроса к модели без перезапуска и сохраняются в config.toml (совпадающие со значением
     /// по умолчанию - удаляются из файла). 400 - пустой обязательный промпт, неизвестная подстановка
     pub const SETTINGS_PROMPTS_SAVE: &str = v1!("/settings/prompts/save");
+    /// GET - статический каталог релизов клиента (`vpk pack`, `client.releases_dir` сервера): `releases.win.json`,
+    /// пакеты `*.nupkg` для обновления и установщик `*-Setup.exe`. Клиент передает адрес с завершающим `/`
+    pub const CLIENT_UPDATES: &str = "/client/updates";
 }
 
 mod checks;

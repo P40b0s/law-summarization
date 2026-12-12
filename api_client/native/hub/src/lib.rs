@@ -6,6 +6,8 @@ mod signals;
 mod client;
 mod logger;
 mod configuration;
+mod updater;
+mod client_settings;
 
 use actors::create_actors;
 use rinf::{dart_shutdown, write_interface};
@@ -21,6 +23,8 @@ write_interface!();
 async fn main() 
 {
     logger::init();
+    // до всего остального: может завершить процесс, чтобы применить скачанное ранее обновление
+    updater::startup();
     // Spawn concurrent tasks.
     // Always use non-blocking async functions like `tokio::fs::File::open`.
     // If you must use blocking code, use `tokio::task::spawn_blocking`

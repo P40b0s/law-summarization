@@ -20,7 +20,7 @@ summarization-core = { path = "../summarization-core" }
 ai-core = { path = "../ai-core" }
 publication-core = { path = "../publication-core" }
 checker-core = { path = "../checker-core" }
-tower-http.workspace = true
+tower-http = { workspace = true, features = ["fs"] }
 thiserror="2.0.18"
 chrono = "0.4.45"
 tokio-stream = {version = "0.1.18", features = ["sync"]}

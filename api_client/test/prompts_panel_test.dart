@@ -1,4 +1,4 @@
-import 'package:api_client/src/controls/prompts_dialog.dart';
+import 'package:api_client/src/controls/settings/prompts_panel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main()

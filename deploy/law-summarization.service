@@ -1,10 +1,13 @@
 # systemd-юнит сервиса суммаризации.
 # Установка (из распакованного архива):
 #   sudo useradd --system --home /opt/law-summarization --shell /sbin/nologin law-summarization
-#   sudo mkdir -p /opt/law-summarization && sudo cp law-summarization-server config.toml /opt/law-summarization/
+#   sudo mkdir -p /opt/law-summarization && sudo cp -r law-summarization-server config.toml client_releases /opt/law-summarization/
 #   sudo chown -R law-summarization: /opt/law-summarization
 #   sudo cp law-summarization.service /etc/systemd/system/ && sudo systemctl daemon-reload
 #   sudo systemctl enable --now law-summarization
+# Обновления клиента: каталог client_releases/ из архива релиза копируется в /opt/law-summarization/ вместе с сервером
+# (config.toml: client.releases_dir), раздается по /client/updates/, клиенты обновляются сами.
+# Установщик клиента - http://<сервер>:8081/client/updates/LawClient-win-Setup.exe
 # Логи: journalctl -u law-summarization -f
 [Unit]
 Description=Law summarization service

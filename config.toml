@@ -77,6 +77,12 @@ signatories = [
     "8fc90ffa-4caa-45ac-a2b2-41fc5df98dc5",
 ]
 
+[client]
+# каталог обновлений клиента, раздается по /client/updates/: приходит в архиве релиза сервера (собирает CI, Velopack),
+# клиенты сами проверяют в нем обновления. Установщик для новых пользователей - /client/updates/LawClient-win-Setup.exe.
+# Относительный путь - от рабочей директории
+# releases_dir = "client_releases"
+
 [gpu]
 # метрики видеокарт машины с моделью для клиента (температура, загрузка, память, мощность):
 # адрес nvidia_gpu_exporter на этой машине (см. deploy/nvidia-gpu-exporter.service). Без адреса не собираются

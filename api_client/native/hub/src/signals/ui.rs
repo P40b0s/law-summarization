@@ -1,4 +1,4 @@
-//! Настройки интерфейса: хранятся в секции `[ui]` config.toml клиента (у каждого клиента свои), не на сервере
+//! Настройки клиента: интерфейс (`[ui]`) и адрес сервера хранятся в config.toml клиента (у каждого клиента свои), не на сервере
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 use crate::configuration::{DocumentsSortField, ThemeKind, UiConfiguration};
@@ -75,3 +75,31 @@ impl From<UiSettings> for UiConfiguration
         }
     }
 }
+
+/// Запрос адреса сервера для вкладки настроек «Подключение»
+#[derive(Deserialize, DartSignal)]
+pub struct ConnectionSettingsRequest {}
+
+/// Адрес сервера из config.toml клиента (и после сохранения - `saved`)
+#[derive(Serialize, RustSignal)]
+pub struct ConnectionSettings
+{
+    pub server_url: String,
+    /// файл, в который записывается адрес
+    pub config_path: String,
+    /// задана переменная `APP_SERVER_URL`: она перекрывает адрес из файла
+    pub env_override: bool,
+    /// ответ на сохранение: адрес применится после перезапуска
+    pub saved: bool,
+}
+
+/// Сохранение адреса сервера в config.toml клиента, неверный адрес - [`super::ErrorSignal`]
+#[derive(Deserialize, DartSignal)]
+pub struct SaveServerUrlRequest
+{
+    pub server_url: String,
+}
+
+/// Перезапуск клиента: новый процесс с теми же аргументами, текущий завершается
+#[derive(Deserialize, DartSignal)]
+pub struct RestartRequest {}

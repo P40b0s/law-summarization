@@ -1,12 +1,11 @@
 import 'dart:async';
 import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/controls/settings/settings_panel.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
 
-///Промпты суммаризации (`[prompts]` config.toml сервера): применяются на сервере со следующего запроса к модели
-///без перезапуска и сохраняются в config.toml
-Future<void> showPromptsDialog(BuildContext context) =>
-  showDialog(context: context, barrierDismissible: false, builder: (_) => const _PromptsDialog());
+///Вкладка «Промпты» окна настроек: промпты суммаризации (`[prompts]` config.toml сервера), применяются на сервере
+///со следующего запроса к модели без перезапуска и сохраняются в config.toml
 
 ///Подстановки `fragment`, как на сервере (`shared/src/prompts.rs`)
 const fragmentPlaceholders = ['document', 'first_page', 'last_page', 'pages'];
@@ -40,14 +39,14 @@ class _Field
   _Field(this.key, this.label, this.help);
 }
 
-class _PromptsDialog extends StatefulWidget
+class PromptsPanel extends StatefulWidget
 {
-  const _PromptsDialog();
+  const PromptsPanel({super.key});
   @override
-  State<_PromptsDialog> createState() => _PromptsDialogState();
+  State<PromptsPanel> createState() => _PromptsPanelState();
 }
 
-class _PromptsDialogState extends State<_PromptsDialog>
+class _PromptsPanelState extends State<PromptsPanel> with AutomaticKeepAliveClientMixin
 {
   final _form = GlobalKey<FormState>();
   final List<StreamSubscription> _subs = [];
@@ -87,7 +86,7 @@ class _PromptsDialogState extends State<_PromptsDialog>
     {
       context.appServices.errorService.spawnError('Промпты суммаризации сохранены, применяются со следующего запроса к модели',
         severity: ErrorSeverity.success);
-      Navigator.pop(context);
+      setState(() => _saving = false);
       return;
     }
     final values = _map(response.prompts);
@@ -168,38 +167,20 @@ class _PromptsDialogState extends State<_PromptsDialog>
   }
 
   @override
+  bool get wantKeepAlive => true;
+
+  @override
   Widget build(BuildContext context)
   {
-    return AlertDialog(
-      title: const Text('Промпты суммаризации'),
-      content: SizedBox(
-        width: 760,
-        child: !_loaded
-          ? const SizedBox(height: 120, child: Center(child: CircularProgressIndicator()))
-          : Form(
-              key: _form,
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('Применяются со следующего запроса к модели без перезапуска сервиса и сохраняются в config.toml сервера '
-                      '(промпт, равный значению по умолчанию, из файла удаляется). Готовые краткие содержания не пересчитываются.'),
-                    for (final field in _fields) _field(field),
-                  ],
-                ),
-              ),
-            ),
-      ),
-      actions: [
-        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Отмена')),
-        FilledButton.icon(
-          icon: _saving
-            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-            : const Icon(Icons.save),
-          label: const Text('Сохранить'),
-          onPressed: _loaded && !_saving ? _save : null,
-        ),
-      ],
+    super.build(context);
+    return SettingsPanelLayout(
+      loaded: _loaded,
+      saving: _saving,
+      form: _form,
+      onSave: _save,
+      intro: 'Применяются со следующего запроса к модели без перезапуска сервиса и сохраняются в config.toml сервера '
+        '(промпт, равный значению по умолчанию, из файла удаляется). Готовые краткие содержания не пересчитываются.',
+      children: [for (final field in _fields) _field(field)],
     );
   }
 }

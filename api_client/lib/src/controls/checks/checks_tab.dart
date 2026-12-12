@@ -1,7 +1,6 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
 import 'package:api_client/src/controls/checks/report_view.dart';
-import 'package:api_client/src/controls/checks/settings_dialog.dart';
 import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
@@ -114,11 +113,6 @@ class ReportsPanel extends StatelessWidget
                   icon: const Icon(Icons.account_balance),
                   label: const Text('Подписанты'),
                   onPressed: () => showSignatoriesDialog(context, checks: true),
-                ),
-                TextButton.icon(
-                  icon: const Icon(Icons.tune),
-                  label: const Text('Параметры'),
-                  onPressed: () => showCheckerSettings(context),
                 ),
               ],
             ),

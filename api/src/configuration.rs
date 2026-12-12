@@ -29,6 +29,25 @@ pub struct Configuration
     pub checker: CheckerConfiguration,
     #[serde(default)]
     pub gpu: GpuConfiguration,
+    #[serde(default)]
+    pub client: ClientConfiguration,
+}
+
+/// `[client]` - раздача обновлений клиента
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct ClientConfiguration
+{
+    /// каталог релизов клиента (вывод `vpk pack`), раздается по `/client/updates/`;
+    /// относительный путь - от рабочей директории. Нет каталога - клиенты не находят обновлений (404)
+    pub releases_dir: std::path::PathBuf,
+}
+impl Default for ClientConfiguration
+{
+    fn default() -> Self
+    {
+        Self { releases_dir: "client_releases".into() }
+    }
 }
 
 /// `[gpu]` - метрики видеокарт машины с моделью

@@ -1,11 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::Deserialize;
 use figment::{Figment, providers::{Env, Format, Toml}, value::Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 
-/// config.toml клиента: рядом с исполняемым файлом (релиз) или в рабочей директории (`flutter run` из `api_client`)
+/// config.toml клиента, см. [`config_files`]
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Configuration
@@ -14,12 +14,29 @@ pub struct Configuration
     pub server_url: String,
     /// настройки интерфейса (`[ui]`), меняются из клиента и записываются обратно в файл ([`save_ui`])
     pub ui: UiConfiguration,
+    pub update: UpdateConfiguration,
 }
 impl Default for Configuration
 {
     fn default() -> Self
     {
-        Self { server_url: "http://127.0.0.1:8081".to_owned(), ui: UiConfiguration::default() }
+        Self { server_url: "http://127.0.0.1:8081".to_owned(), ui: UiConfiguration::default(), update: UpdateConfiguration::default() }
+    }
+}
+
+/// `[update]` - автообновление ([`crate::updater`]), только у клиента, установленного через Velopack
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct UpdateConfiguration
+{
+    /// период проверки обновлений на сервере, мин; 0 - не проверять
+    pub check_period_min: u64,
+}
+impl Default for UpdateConfiguration
+{
+    fn default() -> Self
+    {
+        Self { check_period_min: crate::updater::DEFAULT_CHECK_PERIOD_MIN }
     }
 }
 
@@ -80,28 +97,64 @@ impl ThemeKind
     }
 }
 
-/// Файлы конфигурации по возрастанию приоритета: рядом с исполняемым файлом, затем `./config.toml`
-fn config_paths() -> impl Iterator<Item = PathBuf>
+/// Файлы конфигурации по возрастанию приоритета
+struct ConfigFiles
 {
-    let exe_config = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent).map(|dir| dir.join("config.toml"));
-    exe_config.into_iter().chain(std::iter::once(PathBuf::from("config.toml")))
+    paths: Vec<PathBuf>,
+    /// клиент установлен через Velopack: исполняемый файл в `<корень>\current\`, в корне - `Update.exe`
+    installed: bool,
 }
 
-/// Куда записывать: существующий файл с наибольшим приоритетом (иначе запись перекрылась бы при чтении),
-/// если файлов нет - новый рядом с исполняемым файлом
+/// - установленный клиент: `current\config.toml` из пакета релиза (адрес сервера; `current` заменяется
+///   при обновлении целиком), затем `<корень установки>\config.toml` - настройки пользователя, сохраняются при обновлении.
+///   `./config.toml` не читается: рабочая директория установленного клиента - `current`;
+/// - иначе: рядом с исполняемым файлом, затем `./config.toml` (`flutter run` из `api_client`)
+fn config_files() -> ConfigFiles
+{
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let root = exe_dir.as_deref().and_then(Path::parent).filter(|root| root.join("Update.exe").is_file());
+    let last = root.map_or_else(|| PathBuf::from("config.toml"), |root| root.join("config.toml"));
+    let installed = root.is_some();
+    ConfigFiles { paths: exe_dir.map(|dir| dir.join("config.toml")).into_iter().chain(std::iter::once(last)).collect(), installed }
+}
+
+/// Куда записывать: установленный клиент - всегда в корень установки (файл с одной секцией `[ui]` дополняет
+/// конфигурацию из пакета). Иначе существующий файл с наибольшим приоритетом (иначе запись перекрылась бы
+/// при чтении), если файлов нет - новый рядом с исполняемым файлом
 fn writable_path() -> PathBuf
 {
-    let mut paths: Vec<PathBuf> = config_paths().collect();
-    match paths.iter().rposition(|path| path.is_file())
-    {
-        Some(i) => paths.swap_remove(i),
-        None => paths.swap_remove(0),
-    }
+    let ConfigFiles { mut paths, installed } = config_files();
+    let index = if installed { paths.len() - 1 } else { paths.iter().rposition(|path| path.is_file()).unwrap_or(0) };
+    paths.swap_remove(index)
 }
 
 /// Записывает секцию `[ui]` в config.toml клиента через `toml_edit`: остальные параметры и комментарии сохраняются.
 /// Вызывается из актора по очереди, одновременных записей нет
 pub async fn save_ui(ui: UiConfiguration) -> anyhow::Result<()>
+{
+    edit_file(|document| write_ui(document, ui)).await.map(|_| ())
+}
+
+/// Записывает `server_url` в config.toml клиента (у установленного - в корень установки, сохраняется при обновлении).
+/// Адрес проверяется, применяется после перезапуска клиента. Возвращает файл, в который записан адрес
+pub async fn save_server_url(url: &str) -> anyhow::Result<PathBuf>
+{
+    let url = validate_server_url(url)?;
+    edit_file(|document|
+    {
+        set(document.as_table_mut(), "server_url", url.into());
+        Ok(())
+    }).await
+}
+
+/// Файл, в который записываются изменения из клиента ([`writable_path`])
+pub fn writable_file() -> PathBuf
+{
+    writable_path()
+}
+
+/// Изменение config.toml клиента через `toml_edit`: остальные параметры и комментарии сохраняются
+async fn edit_file(edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>) -> anyhow::Result<PathBuf>
 {
     let path = writable_path();
     let text = match tokio::fs::read_to_string(&path).await
@@ -111,8 +164,20 @@ pub async fn save_ui(ui: UiConfiguration) -> anyhow::Result<()>
         Err(e) => return Err(anyhow::Error::from(e).context(format!("Не удалось прочитать {}", path.display()))),
     };
     let mut document: DocumentMut = text.parse().with_context(|| format!("Не удалось разобрать {}", path.display()))?;
-    write_ui(&mut document, ui)?;
-    tokio::fs::write(&path, document.to_string()).await.with_context(|| format!("Не удалось записать {}", path.display()))
+    edit(&mut document)?;
+    tokio::fs::write(&path, document.to_string()).await.with_context(|| format!("Не удалось записать {}", path.display()))?;
+    Ok(path)
+}
+
+/// Адрес сервера без пробелов по краям или ошибка: `http(s)://хост[:порт]`
+pub fn validate_server_url(url: &str) -> anyhow::Result<&str>
+{
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err()
+    {
+        anyhow::bail!("server_url: неверный адрес сервера `{url}`, ожидается вида http://127.0.0.1:8081");
+    }
+    Ok(url)
 }
 
 fn write_ui(document: &mut DocumentMut, ui: UiConfiguration) -> anyhow::Result<()>
@@ -137,28 +202,43 @@ fn set(section: &mut dyn TableLike, key: &str, mut value: toml_edit::Value)
 
 impl Configuration
 {
-    /// Читает `config.toml` рядом с исполняемым файлом, затем `./config.toml` из рабочей директории (переопределяет),
-    /// затем переменные `APP_*` (`APP_SERVER_URL`).
+    /// Читает файлы [`config_files`] (следующий переопределяет предыдущий), затем переменные `APP_*` (`APP_SERVER_URL`).
     /// Вместе с конфигурацией возвращаются предупреждения о неизвестных ключах
     pub fn new() -> anyhow::Result<(Self, Vec<String>)>
     {
-        // file_exact: Toml::file ищет и в родительских директориях - подхватывал config.toml сервера из корня репозитория.
-        // file_exact на отсутствующий файл дает ошибку, поэтому подключаются только существующие
-        let figment = config_paths()
-            .filter(|path| path.is_file())
-            .fold(Figment::new(), |figment, path| figment.merge(Toml::file_exact(path)))
-            .merge(Env::prefixed("APP_"));
+        let figment = Self::figment();
         let configuration: Self = figment.extract()?;
         let mut warnings = Vec::new();
         let value: Value = figment.extract()?;
         let _ = serde_ignored::deserialize(&value, |path| warnings.push(format!("Неизвестный параметр конфигурации `{path}`, он не используется")))
             .map(|_: Self| ());
-        let url = configuration.server_url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) || reqwest::Url::parse(url).is_err()
-        {
-            anyhow::bail!("server_url: неверный адрес сервера `{url}`, ожидается вида http://127.0.0.1:8081");
-        }
+        validate_server_url(&configuration.server_url)?;
         Ok((configuration, warnings))
+    }
+
+    /// Файлы [`config_files`] и переменные `APP_*`
+    fn figment() -> Figment
+    {
+        // file_exact: Toml::file ищет и в родительских директориях - подхватывал config.toml сервера из корня репозитория.
+        // file_exact на отсутствующий файл дает ошибку, поэтому подключаются только существующие
+        config_files().paths.into_iter()
+            .filter(|path| path.is_file())
+            .fold(Figment::new(), |figment, path| figment.merge(Toml::file_exact(path)))
+            .merge(Env::prefixed("APP_"))
+    }
+
+    /// `server_url` из файлов и переменных окружения без проверки: показывается в настройках, в том числе когда
+    /// конфигурация не загрузилась из-за неверного адреса (его можно исправить из клиента).
+    /// `env_override` - задан `APP_SERVER_URL`: он перекрывает адрес из файла
+    pub fn raw_server_url() -> (String, bool)
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Url { server_url: Option<String> }
+        let env_override = std::env::var_os("APP_SERVER_URL").is_some();
+        let url = Self::figment().extract::<Url>().ok().and_then(|u| u.server_url)
+            .unwrap_or_else(|| Configuration::default().server_url);
+        (url, env_override)
     }
 
     /// Базовый адрес API сервера
@@ -180,6 +260,16 @@ mod tests
     {
         let result = Configuration::new();
         assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[test]
+    fn validates_server_url()
+    {
+        assert_eq!(validate_server_url(" http://10.0.0.2:8081 ").unwrap(), "http://10.0.0.2:8081");
+        assert!(validate_server_url("https://host").is_ok());
+        assert!(validate_server_url("10.0.0.2:8081").is_err());
+        assert!(validate_server_url("http://").is_err());
+        assert!(validate_server_url("").is_err());
     }
 
     #[test]
