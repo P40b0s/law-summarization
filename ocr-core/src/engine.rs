@@ -115,10 +115,10 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>)
             {
                 let result = guarded(&mut tesseract, &job.pdf, job.page, |t, image|
                 {
-                    let (frames, specks) = cleanup.apply(image);
-                    if frames > 0 || specks > 0
+                    let (frames, corners, specks) = cleanup.apply(image);
+                    if frames > 0 || corners > 0 || specks > 0
                     {
-                        debug!("Страница {}: вырезано штампов в рамке {}, убрано пикселей пыли {}", job.page, frames, specks);
+                        debug!("Страница {}: вырезано штампов в рамке {}, уголков {}, убрано пикселей пыли {}", job.page, frames, corners, specks);
                     }
                     layout_upright(t, image)
                 });

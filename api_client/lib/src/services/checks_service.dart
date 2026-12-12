@@ -107,9 +107,100 @@ class ChecksService
     RecheckDocumentRequest(reportId: reportId, eoNumber: doc.eoNumber).sendSignalToRust();
   }
 
+  ///сколько документов перепроверяется одновременно: каждый заново скачивается с портала и распознается
+  static const _batchParallel = 3;
+
+  ///Повторная проверка всех проблемных (не сверенных) документов выбранного отчета, по [_batchParallel] сразу.
+  ///Итог - одним уведомлением в конце
+  void recheckProblems()
+  {
+    final reportId = provider.selectedId;
+    if (reportId == null || provider.batch != null) return;
+    final pending = [
+      for (final d in provider.problemDocuments)
+        if (!provider.isRechecking(reportId, d.eoNumber)) d.eoNumber,
+    ];
+    if (pending.isEmpty) return;
+    final batch = RecheckBatch(reportId, pending);
+    provider.setBatch(batch);
+    for (var i = 0; i < _batchParallel; i++)
+    {
+      _sendNext(batch);
+    }
+  }
+
+  ///Остановка перепроверки всех: неотправленные снимаются, отправленные доделываются. Повторно (итог отправленных
+  ///не пришел, например оборвалось соединение) - очередь сбрасывается сразу
+  void cancelRecheckProblems()
+  {
+    final batch = provider.batch;
+    if (batch == null) return;
+    if (batch.cancelled)
+    {
+      for (final eoNumber in batch.running)
+      {
+        provider.setRechecking(batch.reportId, eoNumber, false);
+      }
+      batch.running.clear();
+    }
+    batch.pending.clear();
+    batch.cancelled = true;
+    if (batch.finished)
+    {
+      _finishBatch(batch);
+    }
+    else
+    {
+      provider.batchChanged();
+    }
+  }
+
+  void _sendNext(RecheckBatch batch)
+  {
+    if (batch.pending.isEmpty) return;
+    final eoNumber = batch.pending.removeAt(0);
+    batch.running.add(eoNumber);
+    provider.setRechecking(batch.reportId, eoNumber, true);
+    RecheckDocumentRequest(reportId: batch.reportId, eoNumber: eoNumber).sendSignalToRust();
+  }
+
+  void _finishBatch(RecheckBatch batch)
+  {
+    provider.setBatch(null);
+    final remained = batch.done - batch.fixed - batch.errors;
+    _errorService.spawnError(
+      '${batch.cancelled ? 'Перепроверка остановлена' : 'Перепроверка завершена'}: документов ${batch.done} из ${batch.total}, '
+        'стали валидными ${batch.fixed}, проблемы остались у $remained${batch.errors > 0 ? ', ошибок ${batch.errors}' : ''}',
+      severity: batch.errors > 0 ? ErrorSeverity.warning : ErrorSeverity.success);
+  }
+
   void _onRechecked(DocumentRechecked result)
   {
     provider.setRechecking(result.reportId, result.eoNumber, false);
+    final batch = provider.batch;
+    if (batch != null && batch.reportId == result.reportId && batch.running.remove(result.eoNumber))
+    {
+      batch.done++;
+      if (result.error != null)
+      {
+        batch.errors++;
+      }
+      else if (result.valid)
+      {
+        batch.fixed++;
+      }
+      _sendNext(batch);
+      if (batch.finished)
+      {
+        _finishBatch(batch);
+      }
+      else
+      {
+        provider.batchChanged();
+      }
+      if (result.error == null && result.reportId == provider.selectedId) _requestReport(result.reportId);
+      return;
+    }
     final error = result.error;
     if (error != null)
     {

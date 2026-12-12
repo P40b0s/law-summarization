@@ -55,6 +55,25 @@ class DocumentChecks
     DocumentChecks._(eoNumber, docId, complexName, pagesCount, results..add(result), hasProblem || isProblem(result.status), verifiedAt);
 }
 
+///Перепроверка всех проблемных документов отчета: очередь, отправляется по несколько
+class RecheckBatch
+{
+  final int reportId;
+  final int total;
+  ///еще не отправлены
+  final List<String> pending;
+  ///отправлены, итога нет
+  final Set<String> running = {};
+  int done = 0;
+  ///стали валидными
+  int fixed = 0;
+  ///перепроверка не удалась
+  int errors = 0;
+  bool cancelled = false;
+  RecheckBatch(this.reportId, this.pending) : total = pending.length;
+  bool get finished => pending.isEmpty && running.isEmpty;
+}
+
 class ChecksProvider extends ChangeNotifier
 {
   List<CheckReport> _reports = [];
@@ -79,6 +98,18 @@ class ChecksProvider extends ChangeNotifier
   ///«только проблемные» - без сверенных оператором
   List<DocumentChecks> get visibleDocuments => _onlyProblems ? _documents.where((d) => d.needsAttention).toList() : _documents;
   int get documentsCount => _documents.length;
+  ///проблемные документы отчета, не сверенные оператором (без учета фильтра)
+  List<DocumentChecks> get problemDocuments => _documents.where((d) => d.needsAttention).toList();
+  RecheckBatch? _batch;
+  ///идет перепроверка всех проблемных
+  RecheckBatch? get batch => _batch;
+  void setBatch(RecheckBatch? batch)
+  {
+    _batch = batch;
+    notifyListeners();
+  }
+  ///прогресс перепроверки изменился
+  void batchChanged() => notifyListeners();
   final Set<String> _rechecking = {};
   ///документ отчета проверяется повторно
   bool isRechecking(int reportId, String eoNumber) => _rechecking.contains('$reportId/$eoNumber');
@@ -123,6 +154,7 @@ class ChecksProvider extends ChangeNotifier
       _documentsReportId = null;
     }
     _rechecking.removeWhere((key) => key.startsWith('$id/'));
+    if (_batch?.reportId == id) _batch = null;
     if (before != _reports.length || _selectedId == null) notifyListeners();
   }
 

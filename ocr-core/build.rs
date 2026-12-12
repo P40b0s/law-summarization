@@ -30,4 +30,9 @@ fn main()
         panic!("Не найден Tesseract 5 (pkg-config tesseract): {}. Установите tesseract-devel и leptonica-devel \
             или укажите TESSERACT_STATIC_DIR со статическими libtesseract.a и libleptonica.a", e);
     }
+    // leptonica вызывается напрямую (setMsgSeverity), а не только через Tesseract
+    if let Err(e) = pkg_config::Config::new().probe("lept")
+    {
+        panic!("Не найдена leptonica (pkg-config lept): {}. Установите leptonica-devel", e);
+    }
 }

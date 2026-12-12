@@ -134,21 +134,24 @@ pub struct PageCleanup
     pub frames: Option<FrameSettings>,
     /// пыль скана не больше стольких дюймов убирается ([`despeckle`]), 0 - не убирается
     pub speck_inch: f32,
+    /// уголки вокруг наименования `┌ ┐` убираются ([`erase_corners`])
+    pub corners: bool,
 }
 
 impl PageCleanup
 {
-    /// Сначала штампы (пыль у рамки - часть ее компоненты), потом пыль. Возвращает (штампов, пылинок)
-    pub fn apply(&self, page: &mut GrayPage) -> (usize, usize)
+    /// Сначала штампы и уголки (пыль у рамки - часть ее компоненты), потом пыль. Возвращает (штампов, уголков, пылинок)
+    pub fn apply(&self, page: &mut GrayPage) -> (usize, usize, usize)
     {
         let frames = self.frames.map_or(0, |settings| erase_frames(page, &settings).len());
+        let corners = if self.corners { erase_corners(page) } else { 0 };
         let specks = if self.speck_inch > 0.0 { despeckle(page, self.speck_inch) } else { 0 };
-        (frames, specks)
+        (frames, corners, specks)
     }
 
     pub fn is_empty(&self) -> bool
     {
-        self.frames.is_none() && self.speck_inch <= 0.0
+        self.frames.is_none() && self.speck_inch <= 0.0 && !self.corners
     }
 }
 
@@ -174,6 +177,101 @@ pub fn despeckle(page: &mut GrayPage, max_inch: f32) -> usize
         page.pixels[i as usize] = 255;
     }
     specks.len()
+}
+
+/// сторона уголка, дюймы: меньше - буква или знак, больше - не уголок (~4 мм у Пермского края)
+const CORNER_SIZE: [f32; 2] = [0.06, 0.5];
+/// уголок из тонких линий: пикселей не больше такой доли прямоугольника (у жирной «Г» больше)
+const CORNER_FILL: f32 = 0.25;
+/// пара уголков - на одной высоте (разница не больше стороны) и не ближе такой доли ширины страницы
+const CORNER_PAIR_DISTANCE: f32 = 0.15;
+
+/// Убирает уголки вокруг наименования (`┌` `┐` вверху, `└` `┘` внизу): Tesseract читает их как буквы внутри
+/// наименования. Уголок - маленькая тонкая компонента, почти все пиксели на двух смежных сторонах прямоугольника.
+/// Убираются только пары - зеркальные уголки на одной высоте (одиночная «Г» в тексте пары не образует).
+/// Возвращает, сколько уголков убрано
+pub fn erase_corners(page: &mut GrayPage) -> usize
+{
+    let (w, h) = (page.width as usize, page.height as usize);
+    let ppi = page.ppi as f32;
+    let (min, max) = ((CORNER_SIZE[0] * ppi) as usize, (CORNER_SIZE[1] * ppi) as usize);
+    let ink: Vec<bool> = page.pixels.iter().map(|&p| p < INK).collect();
+    // (сверху, слева, прямоугольник, пиксели)
+    let mut corners: Vec<(bool, bool, [usize; 4], Vec<u32>)> = Vec::new();
+    components(&ink, w, h, |component, [l, t, r, b]|
+    {
+        let (bw, bh) = (r - l + 1, b - t + 1);
+        if bw < min || bh < min || bw > max || bh > max || bw > 3 * bh || bh > 3 * bw
+            || component.len() as f32 > CORNER_FILL * (bw * bh) as f32
+        {
+            return;
+        }
+        if let Some((top, left)) = corner_shape(component, w, [l, t, r, b])
+        {
+            corners.push((top, left, [l, t, r, b], component.to_vec()));
+        }
+    });
+    let distance = (CORNER_PAIR_DISTANCE * w as f32) as usize;
+    let mut erase = vec![false; corners.len()];
+    for (i, (top, left, a, _)) in corners.iter().enumerate()
+    {
+        if !left
+        {
+            continue;
+        }
+        // зеркальный уголок справа на той же высоте
+        let side = (a[3] - a[1]).max(a[2] - a[0]);
+        if let Some(j) = corners.iter().position(|(t2, l2, b, _)| t2 == top && !l2 && b[0] >= a[2] + distance
+            && (if *top { b[1].abs_diff(a[1]) } else { b[3].abs_diff(a[3]) }) <= side)
+        {
+            erase[i] = true;
+            erase[j] = true;
+        }
+    }
+    let mut erased = 0;
+    for ((_, _, _, pixels), _) in corners.iter().zip(&erase).filter(|(_, e)| **e)
+    {
+        for &i in pixels
+        {
+            page.pixels[i as usize] = 255;
+        }
+        erased += 1;
+    }
+    erased
+}
+
+/// Форма уголка: почти все пиксели на двух смежных сторонах прямоугольника, обе заполнены.
+/// `Some((сверху, слева))` - где горизонтальная и вертикальная линии
+fn corner_shape(component: &[u32], w: usize, [l, t, r, b]: [usize; 4]) -> Option<(bool, bool)>
+{
+    let edge = ((r - l).min(b - t) / 5).max(2);
+    let (bw, bh) = (r - l + 1, b - t + 1);
+    let mut sides = [vec![false; bw], vec![false; bw], vec![false; bh], vec![false; bh]];
+    // пиксели на каждой паре смежных сторон: верх-лево, верх-право, низ-лево, низ-право
+    let mut on = [0usize; 4];
+    for &i in component
+    {
+        let (x, y) = (i as usize % w, i as usize / w);
+        let (top, bottom, left, right) = (y < t + edge, y > b - edge, x < l + edge, x > r - edge);
+        if top { sides[0][x - l] = true; }
+        if bottom { sides[1][x - l] = true; }
+        if left { sides[2][y - t] = true; }
+        if right { sides[3][y - t] = true; }
+        for (k, near) in [top || left, top || right, bottom || left, bottom || right].into_iter().enumerate()
+        {
+            on[k] += usize::from(near);
+        }
+    }
+    let filled = |side: &Vec<bool>| side.iter().filter(|&&v| v).count() * 10 >= side.len() * 8;
+    let full = [filled(&sides[0]), filled(&sides[1]), filled(&sides[2]), filled(&sides[3])];
+    // противоположная вертикаль или горизонталь заполнена - рамка или буква «П», «Н», а не уголок
+    if (full[0] && full[1]) || (full[2] && full[3])
+    {
+        return None;
+    }
+    [(true, true, 0), (true, false, 1), (false, true, 2), (false, false, 3)].into_iter()
+        .find(|&(top, left, k)| full[if top { 0 } else { 1 }] && full[if left { 2 } else { 3 }] && on[k] * 10 >= component.len() * 9)
+        .map(|(top, left, _)| (top, left))
 }
 
 /// Пиксели компоненты лежат по краям прямоугольника `[l, t, r, b]` и заполняют не меньше `min_sides` его сторон
@@ -301,6 +399,29 @@ mod tests
             line(&mut page, [100 + i * 200, 400, 100 + i * 200, 550], 1);
         }
         assert!(erase_frames(&mut page, &FrameSettings::default()).is_empty());
+    }
+
+    #[test]
+    fn erases_paired_corners_only()
+    {
+        let mut page = page();
+        // ┌ ... ┐ вокруг наименования (линии 2 пикселя, сторона 15)
+        line(&mut page, [100, 200, 115, 201], 1);
+        line(&mut page, [100, 200, 101, 215], 1);
+        line(&mut page, [600, 202, 615, 203], 1);
+        line(&mut page, [614, 202, 615, 217], 1);
+        // наименование между ними остается
+        line(&mut page, [130, 210, 140, 220], 1);
+        // одиночный уголок и жирная «Г» без пары - остаются
+        line(&mut page, [100, 500, 115, 501], 1);
+        line(&mut page, [100, 500, 101, 515], 1);
+        line(&mut page, [300, 600, 315, 605], 1);
+        line(&mut page, [300, 600, 305, 615], 1);
+        let before = page.pixels.iter().filter(|&&p| p == 0).count();
+        assert_eq!(erase_corners(&mut page), 2);
+        let after = page.pixels.iter().filter(|&&p| p == 0).count();
+        assert_eq!(before - after, 2 * (16 * 2 + 16 * 2 - 4));
+        assert_eq!(page.pixels[(215 * page.width + 135) as usize], 0, "наименование не тронуто");
     }
 
     impl GrayPage

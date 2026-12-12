@@ -292,10 +292,12 @@ fn write_checker(document: &mut DocumentMut, settings: &CheckerSettings) -> anyh
     let [from, to] = title.warning_similarity;
     set(table_title, "warning_similarity", Value::Array(Array::from_iter([float(from), float(to)])));
     set(table_title, "model_second_opinion", title.model_second_opinion.into());
+    set(table_title, "model_from_similarity", float(title.model_from_similarity));
     let strings = |items: &[String]| Value::Array(items.iter().map(|s| s.trim()).collect());
     set(table_title, "preamble", strings(&title.preamble));
     set(table_title, "operative", strings(&title.operative));
     set(table_title, "speck_mm", float(title.speck_mm));
+    set(table_title, "erase_corners", title.erase_corners.into());
     let stamps = &title.stamps;
     let table_stamps = if title_inline { inline_table(table_title, "stamps")? } else { table(table_title, "stamps")? };
     set(table_stamps, "enabled", stamps.enabled.into());
@@ -436,11 +438,13 @@ mod tests
         settings.blank_page.pale_pages_percent = 50.0;
         settings.title.warning_similarity = [0.7, 0.92];
         settings.title.model_second_opinion = false;
+        settings.title.model_from_similarity = 0.6;
         settings.title.preamble = vec!["В соответствии".to_owned(), "Руководствуясь".to_owned()];
         settings.title.operative.push("решил".to_owned());
         settings.title.stamps.min_sides = 4;
         settings.title.stamps.gap_mm = 0.3;
         settings.title.speck_mm = 0.4;
+        settings.title.erase_corners = false;
         settings
     }
 

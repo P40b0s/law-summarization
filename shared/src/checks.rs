@@ -106,9 +106,11 @@ pub enum CheckDetails
     {
         /// похожесть наименования на ближайший фрагмент первой страницы 0..1
         title_similarity: f32,
-        /// отличающиеся фрагменты (только у похожих наименований, в диапазоне `warning_similarity` и выше)
+        /// отличающиеся фрагменты (только у похожих наименований: в диапазоне `warning_similarity` и выше,
+        /// в зоне наименования - от `model_from_similarity`)
         differences: Vec<TitleDifference>,
-        /// второе мнение модели по изображению страницы (только для `warning`, если включено)
+        /// второе мнение модели по изображению страницы (для `warning` и совпадений в зоне наименования
+        /// от `model_from_similarity`, если включено)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<TitleModelVerdict>,
         /// второе мнение модели запрашивалось, но не получено (ошибка запроса или ответ не разобран)
@@ -350,6 +352,10 @@ pub struct TitleSettings
     /// для `warning` - второе мнение модели по изображению первой страницы: совпадает - `passed`,
     /// не совпадает - `failed`, ответ не получен - остается `warning`
     pub model_second_opinion: bool,
+    /// ниже `warning_similarity[0]`, но не ниже этого - совпадение в зоне наименования (`preamble`, `operative`)
+    /// тоже идет модели: Tesseract потерял строку наименования или в ней штамп. Совпадает - `passed`, иначе `failed`.
+    /// Равно `warning_similarity[0]` - выключено
+    pub model_from_similarity: f32,
     /// начало преамбулы: строка страницы, начинающаяся так (с учетом регистра), - конец зоны наименования.
     /// Наименование ищется только выше: ниже его повторяют пункт 1 и ссылки на другие акты
     pub preamble: Vec<String>,
@@ -360,6 +366,9 @@ pub struct TitleSettings
     /// пыль скана (точки не больше стольких мм) убирается перед распознаванием первой страницы: на зашумленных
     /// сканах Tesseract читает ее как `. -. |` внутри строк. Точка и запятая текста ~0.5 мм. 0 - не убирается
     pub speck_mm: f32,
+    /// уголки `┌ ┐` вокруг наименования убираются перед распознаванием первой страницы: Tesseract читает их
+    /// как буквы внутри наименования
+    pub erase_corners: bool,
 }
 
 impl Default for TitleSettings
@@ -372,10 +381,12 @@ impl Default for TitleSettings
             enabled: true,
             warning_similarity: [0.75, 0.9],
             model_second_opinion: true,
+            model_from_similarity: 0.5,
             preamble: list(&["В соответствии", "В соответствие", "На основании", "В целях", "В связи", "Руководствуясь", "Во исполнение", "В рамках"]),
             operative: list(&["постановляет", "постановляю", "приказываю", "приказывает", "распоряжаюсь", "распоряжается"]),
             stamps: StampSettings::default(),
             speck_mm: 0.25,
+            erase_corners: true,
         }
     }
 }
@@ -444,6 +455,8 @@ impl CheckerSettings
         let [from, to] = self.title.warning_similarity;
         check((0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) && from <= to,
             "checker.title.warning_similarity должен быть [от, до], 0 <= от <= до <= 1");
+        check((0.0..=from).contains(&self.title.model_from_similarity),
+            "checker.title.model_from_similarity должен быть от 0 до нижней границы warning_similarity");
         check(self.title.preamble.iter().chain(&self.title.operative).all(|s| !s.trim().is_empty()),
             "checker.title.preamble и checker.title.operative не должны содержать пустых строк");
         let stamps = &self.title.stamps;

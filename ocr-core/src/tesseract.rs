@@ -24,6 +24,14 @@ const PSM_SINGLE_BLOCK: c_int = 6;
 const RIL_TEXTLINE: c_int = 2;
 const RIL_WORD: c_int = 3;
 const RIL_SYMBOL: c_int = 4;
+/// leptonica `L_SEVERITY_ERROR`: только ошибки
+const L_SEVERITY_ERROR: c_int = 5;
+
+/// Предупреждения leptonica не нужны: Tesseract упаковывает картинку каждой строки в PNG в памяти
+/// (`ImageData::SetPix`), а статическая leptonica сервера собрана без libpng (build/Containerfile.musl) -
+/// на каждую строку `changeFormatForMissingLib: png library missing; output bmp format`. BMP читается
+/// обратно так же и дешевле сжатия PNG, распознавание не меняется
+static QUIET_LEPTONICA: std::sync::Once = std::sync::Once::new();
 
 #[allow(non_camel_case_types)]
 type TessResultIterator = c_void;
@@ -56,6 +64,8 @@ unsafe extern "C"
         right: *mut c_int, bottom: *mut c_int) -> c_int;
     fn TessBaseAPIClear(handle: *mut TessBaseAPI);
     fn TessDeleteText(text: *const c_char);
+    /// leptonica: минимальная важность сообщений в stderr, возвращает прежнюю
+    fn setMsgSeverity(newsev: c_int) -> c_int;
 }
 
 /// Изображение страницы: 8 бит на пиксель (оттенки серого), строки подряд без выравнивания
@@ -109,6 +119,8 @@ impl Tesseract
 {
     pub fn new() -> anyhow::Result<Self>
     {
+        // SAFETY: глобальная настройка leptonica без указателей, один раз до первого экземпляра
+        QUIET_LEPTONICA.call_once(|| unsafe { setMsgSeverity(L_SEVERITY_ERROR); });
         // SAFETY: TessBaseAPICreate без аргументов, NULL проверяется
         let handle = unsafe { TessBaseAPICreate() };
         if handle.is_null()

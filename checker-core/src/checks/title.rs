@@ -116,8 +116,11 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     {
         None
     };
+    // с какой похожести - мнение модели: совпадение в зоне наименования ниже `fail_below` - тоже (Tesseract потерял
+    // строку наименования, а повтор в тексте ниже уже не ищется); вне зоны - только похожие
+    let model_from = if found.in_zone && cfg.model_second_opinion { cfg.model_from_similarity.min(fail_below) } else { fail_below };
     // отличия ищутся только у похожих наименований, у чужого документа отличается все
-    let found_differences = if found.similarity < 1.0 && found.similarity >= fail_below
+    let found_differences = if found.similarity < 1.0 && found.similarity >= model_from
     {
         differences(&expected.chars, &page.chars[found.start..found.end])
     }
@@ -153,7 +156,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     let mut message = format!("Наименование совпадает с первой страницей на {}%", (similarity * 1000.0).floor() / 10.0);
     write_differences(&mut message, &differences);
     write_unknown(&mut message, &unknown);
-    if similarity < fail_below || !cfg.model_second_opinion
+    if similarity < model_from || !cfg.model_second_opinion
     {
         let status = if similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
         return Outcome::new(CheckKind::Title, status, Some(message), details(differences, None));
@@ -179,7 +182,8 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
             let error = format!("{:#}", e);
             warn!("Документ {}: мнение модели по наименованию не получено: {}", card.eo_number, error);
             let _ = write!(message, ". Мнение модели не получено: {}", error);
-            Outcome::new(CheckKind::Title, CheckStatus::Warning, Some(message),
+            let status = if similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
+            Outcome::new(CheckKind::Title, status, Some(message),
                 Some(CheckDetails::Title { title_similarity: similarity, differences, model: None, model_error: Some(error) }))
         }
     }
@@ -598,10 +602,11 @@ async fn page_layout<T: PageModel>(model: &T, card: &PublicationDocumentCard, pd
         .ok()
 }
 
-/// Очистка первой страницы перед распознаванием: штампы в рамке (`[checker.title.stamps]`) и пыль скана (`speck_mm`)
+/// Очистка первой страницы перед распознаванием: штампы в рамке (`[checker.title.stamps]`), уголки вокруг
+/// наименования (`erase_corners`) и пыль скана (`speck_mm`)
 fn cleanup(cfg: &TitleConfiguration) -> crate::PageCleanup
 {
-    crate::PageCleanup { frames: frame_settings(cfg), speck_inch: cfg.speck_mm / 25.4 }
+    crate::PageCleanup { frames: frame_settings(cfg), speck_inch: cfg.speck_mm / 25.4, corners: cfg.erase_corners }
 }
 
 /// Штампы в рамке на первой странице (`[checker.title.stamps]`), выключены - `None`
@@ -646,8 +651,8 @@ impl<'a> TitleZone<'a>
         Self { preamble: &cfg.preamble, operative }
     }
 
-    /// Конец зоны наименования в символах `page`: начало преамбулы или постановляющей части, нет их - вся страница
-    fn end(&self, page: &Normalized, raw: &str) -> usize
+    /// Конец зоны наименования в символах `page`: начало преамбулы или постановляющей части, нет их - `None`
+    fn end(&self, page: &Normalized, raw: &str) -> Option<usize>
     {
         let mut line_start = 0;
         let preamble = raw.split_inclusive('\n')
@@ -663,7 +668,7 @@ impl<'a> TitleZone<'a>
         let operative = self.operative.iter()
             .filter_map(|word| page.chars.windows(word.len()).position(|w| w == word.as_slice()))
             .min();
-        preamble.into_iter().chain(operative).min().unwrap_or(page.chars.len())
+        preamble.into_iter().chain(operative).min()
     }
 }
 
@@ -676,13 +681,13 @@ impl<'a> TitleZone<'a>
 /// Зона не найдена (законы, договоры без преамбулы) или в ней наименованию не уместиться - вся страница, [`find`]
 fn locate(expected: &Normalized, page: &Normalized, raw: &str, zone: &TitleZone, acceptable: f32) -> Found
 {
-    let end = zone.end(page, raw);
-    if (end as f32) < expected.chars.len() as f32 * acceptable
+    let Some(end) = zone.end(page, raw).filter(|&end| end as f32 >= expected.chars.len() as f32 * acceptable)
+    else
     {
         return find(&expected.chars, &page.chars, acceptable);
-    }
+    };
     // точное совпадение - первое, иначе лучшее в зоне
-    find(&expected.chars, &page.chars[..end], 1.0)
+    Found { in_zone: true, ..find(&expected.chars, &page.chars[..end], 1.0) }
 }
 
 impl PageRects
@@ -785,6 +790,8 @@ struct Found
     /// фрагмент страницы `start..end` в символах
     start: usize,
     end: usize,
+    /// найдено в зоне наименования ([`TitleZone`]), а не по всей странице
+    in_zone: bool,
 }
 
 /// Поиск `pattern` в `text` с ошибками (алгоритм Селлерса), O(|pattern| * |text|), одна строка таблицы.
@@ -795,7 +802,7 @@ fn find(pattern: &[char], text: &[char], acceptable: f32) -> Found
     let allowed = ((1.0 - acceptable) * pattern.len() as f32) as usize;
     if pattern.is_empty()
     {
-        return Found { similarity: 1.0, start: 0, end: 0 };
+        return Found { similarity: 1.0, start: 0, end: 0, in_zone: false };
     }
     // col[i] - (расстояние, начало фрагмента) для pattern[..i] и лучшего фрагмента, заканчивающегося на текущем символе
     let mut col: Vec<(usize, usize)> = (0..=pattern.len()).map(|i| (i, 0)).collect();
@@ -830,7 +837,7 @@ fn find(pattern: &[char], text: &[char], acceptable: f32) -> Found
         }
     }
     let (distance, start, end) = first.map_or(best, |f| f.0);
-    Found { similarity: 1.0 - distance as f32 / pattern.len() as f32, start, end }
+    Found { similarity: 1.0 - distance as f32 / pattern.len() as f32, start, end, in_zone: false }
 }
 
 /// Отличие: диапазоны символов в наименовании и во фрагменте страницы (пустой - символы отсутствуют)
@@ -1536,6 +1543,34 @@ mod tests
         assert_eq!(shown, "[6] распределении");
     }
 
+    /// Tesseract потерял строку наименования: совпадение в зоне ниже `warning_similarity[0]` решает модель,
+    /// вне зоны (нет преамбулы и постановляющей части) - сразу failed
+    #[tokio::test]
+    async fn lost_title_line_goes_to_model()
+    {
+        let lost = "ПРАВИТЕЛЬСТВО РОССИЙСКОЙ ФЕДЕРАЦИИ\nПОСТАНОВЛЕНИЕ\nот 25 ноября 2026 г. № 1576\nМОСКВА\n\
+            О внесении изменений в акты Правительства\nВ соответствии с законом постановляю:";
+        let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
+        let outcome = run(&Page(lost, Some(r#"{"match": true}"#)), &card(DECREE), &pdf(), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
+        let Some(CheckDetails::Title { title_similarity, model: Some(verdict), differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
+        assert!((0.5..0.75).contains(title_similarity) && verdict.matches && !differences.is_empty(), "{title_similarity}");
+
+        let answer = r#"{"match": false, "differences": [{"card": "некоторые акты", "page": "отдельные акты"}]}"#;
+        assert_eq!(run(&Page(lost, Some(answer)), &card(DECREE), &pdf(), &cfg, false).await.status, CheckStatus::Failed);
+        // ответа нет - не warning: совпадение ниже нижней границы
+        assert_eq!(run(&Page(lost, None), &card(DECREE), &pdf(), &cfg, false).await.status, CheckStatus::Failed);
+        // порог равен нижней границе - выключено, модель не спрашивается
+        let off = TitleConfiguration { model_from_similarity: 0.75, ..cfg.clone() };
+        let outcome = run(&Page(lost, Some(r#"{"match": true}"#)), &card(DECREE), &pdf(), &off, false).await;
+        assert_eq!(outcome.status, CheckStatus::Failed);
+        // зоны нет - модель не спрашивается
+        let outside = lost.replace("В соответствии с законом постановляю:", "");
+        let outside: &'static str = Box::leak(outside.into_boxed_str());
+        let outcome = run(&Page(outside, Some(r#"{"match": true}"#)), &card(DECREE), &pdf(), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Failed, "{:?}", outcome.message);
+    }
+
     /// Испорченное распознаванием наименование вверху, а ниже его почти дословно повторяют пункт 1 и ссылка
     /// преамбулы: сравнивается то, что вверху
     #[test]
@@ -1553,10 +1588,11 @@ mod tests
         let found = locate(&expected, &page, raw, &zone, 0.75);
         let text: String = page.chars[found.start..found.end].iter().collect();
         assert!(text.starts_with("опризнании") && text.ends_with("2019г"), "{text}");
-        // слова границ зоны - из настроек: без них зоны нет, берется повтор в пункте 1
+        assert!(found.in_zone);
+        // слова границ зоны - из настроек: без них зоны нет, вся страница - первое приемлемое совпадение
         let empty = TitleConfiguration { preamble: Vec::new(), operative: Vec::new(), ..TitleConfiguration::default() };
         let found = locate(&expected, &page, raw, &TitleZone::new(&empty), 0.75);
-        assert!(page.chars[found.start..found.end].starts_with(&['1']), "{found:?}");
+        assert!(!found.in_zone && page.chars[found.start..found.end].starts_with(&['о']), "{found:?}");
         // без преамбулы и постановляющей части - вся страница, первое приемлемое совпадение
         let law = "ЗАКОН\nО признании утратившим силу приказа Министерства природных ресурсов и экологии Чувашской Республики от 11 апреля 2019 г. № 276\nСтатья 1";
         let page = Normalized::new(law);

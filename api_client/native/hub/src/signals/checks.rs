@@ -99,6 +99,8 @@ pub struct CheckerSettings
     /// не ниже - `passed`
     pub warning_to: f32,
     pub model_second_opinion: bool,
+    /// с этой похожести совпадение в зоне наименования ниже `warning_from` тоже идет модели
+    pub model_from: f32,
     /// начала преамбулы и слова постановляющей части - границы зоны наименования
     pub title_preamble: Vec<String>,
     pub title_operative: Vec<String>,
@@ -114,6 +116,8 @@ pub struct CheckerSettings
     pub stamps_gap_mm: f32,
     /// пыль скана не больше стольких мм убирается, 0 - нет
     pub speck_mm: f32,
+    /// уголки вокруг наименования убираются
+    pub erase_corners: bool,
 }
 impl From<shared::CheckerSettings> for CheckerSettings
 {
@@ -136,6 +140,7 @@ impl From<shared::CheckerSettings> for CheckerSettings
             warning_from: title.warning_similarity[0],
             warning_to: title.warning_similarity[1],
             model_second_opinion: title.model_second_opinion,
+            model_from: title.model_from_similarity,
             stamps_enabled: title.stamps.enabled,
             stamps_min_width_percent: title.stamps.min_width_percent,
             stamps_min_height_percent: title.stamps.min_height_percent,
@@ -146,6 +151,7 @@ impl From<shared::CheckerSettings> for CheckerSettings
             stamps_min_sides: title.stamps.min_sides,
             stamps_gap_mm: title.stamps.gap_mm,
             speck_mm: title.speck_mm,
+            erase_corners: title.erase_corners,
             title_preamble: title.preamble,
             title_operative: title.operative,
         }
@@ -175,9 +181,11 @@ impl From<CheckerSettings> for shared::CheckerSettings
                 enabled: value.title_enabled,
                 warning_similarity: [value.warning_from, value.warning_to],
                 model_second_opinion: value.model_second_opinion,
+                model_from_similarity: value.model_from,
                 preamble: value.title_preamble,
                 operative: value.title_operative,
                 speck_mm: value.speck_mm,
+                erase_corners: value.erase_corners,
                 stamps: shared::StampSettings
                 {
                     enabled: value.stamps_enabled,

@@ -29,6 +29,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
   bool _paleEnabled = true;
   final _warningFrom = TextEditingController();
   final _warningTo = TextEditingController();
+  final _modelFrom = TextEditingController();
   final _preamble = TextEditingController();
   final _operative = TextEditingController();
   final _stampMinWidth = TextEditingController();
@@ -41,6 +42,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
   final _stampGap = TextEditingController();
   final _speck = TextEditingController();
   bool _stampsEnabled = true;
+  bool _eraseCorners = true;
   bool _titleEnabled = true;
   bool _secondOpinion = true;
   bool _loaded = false;
@@ -80,11 +82,13 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       _palePages.text = _number(s.palePagesPercent);
       _warningFrom.text = _number(s.warningFrom * 100);
       _warningTo.text = _number(s.warningTo * 100);
+      _modelFrom.text = _number(s.modelFrom * 100);
       _titleEnabled = s.titleEnabled;
       _secondOpinion = s.modelSecondOpinion;
       _preamble.text = s.titlePreamble.join('\n');
       _operative.text = s.titleOperative.join('\n');
       _stampsEnabled = s.stampsEnabled;
+      _eraseCorners = s.eraseCorners;
       _stampMinWidth.text = _number(s.stampsMinWidthPercent);
       _stampMinHeight.text = _number(s.stampsMinHeightPercent);
       _stampMaxWidth.text = _number(s.stampsMaxWidthPercent);
@@ -129,6 +133,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       warningFrom: _parse(_warningFrom.text)! / 100,
       warningTo: _parse(_warningTo.text)! / 100,
       modelSecondOpinion: _secondOpinion,
+      modelFrom: _parse(_modelFrom.text)! / 100,
       titlePreamble: _lines(_preamble.text),
       titleOperative: _lines(_operative.text),
       stampsEnabled: _stampsEnabled,
@@ -141,6 +146,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       stampsMinSides: int.parse(_stampMinSides.text.trim()),
       stampsGapMm: _parse(_stampGap.text)!,
       speckMm: _parse(_speck.text)!,
+      eraseCorners: _eraseCorners,
     ));
   }
 
@@ -151,7 +157,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
     {
       sub.cancel();
     }
-    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _paleThreshold, _paleDark, _palePages, _warningFrom, _warningTo,
+    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _paleThreshold, _paleDark, _palePages, _warningFrom, _warningTo, _modelFrom,
       _preamble, _operative, _stampMinWidth, _stampMinHeight, _stampMaxWidth, _stampMaxHeight, _stampEdge, _stampSideFill,
       _stampMinSides, _stampGap, _speck])
     {
@@ -181,6 +187,14 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
     if (error != null) return error;
     final from = _parse(_warningFrom.text);
     return from != null && _parse(text!)! < from ? 'не меньше нижней границы' : null;
+  }
+
+  String? _modelFromValidator(String? text)
+  {
+    final error = _double(0, 100)(text);
+    if (error != null) return error;
+    final from = _parse(_warningFrom.text);
+    return from != null && _parse(text!)! > from ? 'не больше «Warning от»' : null;
   }
 
   String? _paleThresholdValidator(String? text)
@@ -299,6 +313,9 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
           value: _secondOpinion,
           onChanged: _saving ? null : (v) => setState(() => _secondOpinion = v),
         ),
+        _field(_modelFrom, 'Модели в зоне наименования от',
+          'Совпадение в зоне наименования ниже «Warning от», но не ниже этого - тоже на мнение модели '
+          '(Tesseract потерял строку, вклеил штамп). Равно «Warning от» - выключено', _modelFromValidator, suffix: '%'),
         const SettingsSection('Зона наименования'),
         const Padding(
           padding: EdgeInsets.only(bottom: 6),
@@ -310,6 +327,13 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
         const SettingsSection('Очистка первой страницы'),
         _field(_speck, 'Убирать пыль скана до', 'Точки на зашумленных сканах Tesseract читает как «. -. |» внутри строк. '
           'Точка текста ~0.5 мм. 0 - не убирать', _double(0, 2), suffix: 'мм'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Убирать уголки вокруг наименования'),
+          subtitle: const Text('Пара уголков ┌ ┐ на одной высоте: Tesseract читает их как буквы внутри наименования'),
+          value: _eraseCorners,
+          onChanged: _saving ? null : (v) => setState(() => _eraseCorners = v),
+        ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Вырезать штампы в рамке'),

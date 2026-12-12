@@ -77,6 +77,7 @@ class ReportView extends StatelessWidget
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              _recheckProblemsButton(context, report, provider),
               _copyProblemsButton(context, provider),
               const SizedBox(width: 8),
               const Text('Только проблемные', style: TextStyle(fontSize: 15)),
@@ -94,6 +95,47 @@ class ReportView extends StatelessWidget
       ],
     );
   }
+}
+
+///Перепроверка всех проблемных документов отчета; идет - прогресс и остановка
+Widget _recheckProblemsButton(BuildContext context, CheckReport report, ChecksProvider provider)
+{
+  final service = context.appServices.checksService;
+  final batch = provider.batch;
+  if (batch != null)
+  {
+    if (batch.reportId != report.id)
+    {
+      return const IconButton(tooltip: 'Идет перепроверка другого отчета', icon: Icon(Icons.replay_circle_filled), onPressed: null);
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+        const SizedBox(width: 8),
+        Text(batch.cancelled ? 'Останавливается: ${batch.done}/${batch.total}' : 'Перепроверка: ${batch.done}/${batch.total}',
+          style: const TextStyle(fontSize: 15)),
+        IconButton(
+          tooltip: batch.cancelled
+            ? 'Сбросить сразу, не дожидаясь начатых документов'
+            : 'Остановить: неотправленные документы не перепроверяются, начатые доделываются',
+          icon: const Icon(Icons.stop_circle_outlined),
+          onPressed: service.cancelRecheckProblems,
+        ),
+      ],
+    );
+  }
+  final count = provider.resultsLoaded ? provider.problemDocuments.length : 0;
+  final active = isActive(report.status);
+  return IconButton(
+    tooltip: active
+      ? 'Проверка еще идет'
+      : count == 0
+        ? 'Нет проблемных документов'
+        : 'Проверить повторно все проблемные документы ($count): заново с портала, страницы распознаются заново',
+    icon: const Icon(Icons.replay_circle_filled),
+    onPressed: active || count == 0 ? null : service.recheckProblems,
+  );
 }
 
 ///Проблемные документы списка (с учетом фильтра) в буфер обмена текстом: наименование, номер опубликования, ошибки
