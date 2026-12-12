@@ -83,6 +83,12 @@ pub trait PageModel: Send + Sync + 'static
     {
         async { Err(anyhow::anyhow!("рамки символов не поддерживаются")) }
     }
+    /// распознанные вырезки наименования страницы (детектор наименования), рамки символов в долях страницы.
+    /// По умолчанию детектора нет - пусто
+    fn title_layouts(&self, _pdf: &PdfDocument, _page: u32, _cleanup: PageCleanup) -> impl Future<Output = anyhow::Result<Vec<PageLayout>>> + Send
+    {
+        async { Ok(Vec::new()) }
+    }
 }
 
 /// Проверка в очереди
@@ -502,6 +508,8 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
     {
         let mut documents: Vec<PublicationDocumentCard> = Vec::new();
         let mut failed_days = Vec::new();
+        // портал ответил, но документов за день нет: оператору видно, что день не пропущен из-за ошибки
+        let mut empty_days = Vec::new();
         // день - ~5 запросов к порталу (по 200 документов), за период в несколько недель по очереди это минуты:
         // дни запрашиваются по несколько сразу, порядок дней сохраняется
         let mut days = futures::stream::iter(job.from.iter_days().take_while(|d| *d <= job.to))
@@ -511,6 +519,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             match result
             {
+                Ok(docs) if docs.is_empty() => empty_days.push(day.to_string()),
                 Ok(docs) => documents.extend(docs),
                 Err(e) =>
                 {
@@ -526,7 +535,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         drop(seen);
         if documents.is_empty() && !failed_days.is_empty()
         {
-            anyhow::bail!("Не удалось получить документы за {}", failed_days.join(", "));
+            anyhow::bail!("{}", days_note(&failed_days, &empty_days).unwrap_or_default());
         }
         // продолжение прерванного отчета: проверенные документы уже в результатах
         let checked = self.store.checked_documents(job.report_id).await?;
@@ -579,7 +588,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             info!("Отчет проверки {}: {} документов уже были проверены в других отчетах, результаты скопированы", job.report_id, copied);
         }
-        Ok((!failed_days.is_empty()).then(|| format!("Не удалось получить документы за {}", failed_days.join(", "))))
+        Ok(days_note(&failed_days, &empty_days))
     }
 
     /// Все проверки документа по его PDF (скачивается один раз на все проверки). PDF не получен или больше
@@ -714,9 +723,31 @@ fn until_next(now: NaiveDateTime, at: NaiveTime) -> Duration
     (next - now).to_std().unwrap_or(Duration::from_secs(60))
 }
 
+/// Примечание отчета о днях без документов: не получены (ошибка портала) и пустые (портал ответил, документов нет)
+fn days_note(failed: &[String], empty: &[String]) -> Option<String>
+{
+    let failed = (!failed.is_empty()).then(|| format!("Не удалось получить документы за {}", failed.join(", ")));
+    let empty = (!empty.is_empty()).then(|| format!("Документов за {} не найдено", empty.join(", ")));
+    match (failed, empty)
+    {
+        (Some(failed), Some(empty)) => Some(format!("{failed}. {empty}")),
+        (failed, empty) => failed.or(empty),
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
+    #[test]
+    fn days_note_separates_failed_and_empty()
+    {
+        let days = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::days_note(&[], &[]), None);
+        assert_eq!(super::days_note(&[], &days(&["2026-03-29"])).as_deref(), Some("Документов за 2026-03-29 не найдено"));
+        assert_eq!(super::days_note(&days(&["2026-03-31"]), &days(&["2026-03-29", "2026-03-30"])).as_deref(),
+            Some("Не удалось получить документы за 2026-03-31. Документов за 2026-03-29, 2026-03-30 не найдено"));
+    }
+
     use bytes::Bytes;
     /// PDF из `pages` страниц 300x400 pt: белые или с темным блоком на большую часть листа ("текст")
     pub(crate) fn test_pdf(pages: usize, ink: bool) -> Bytes

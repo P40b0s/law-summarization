@@ -32,13 +32,17 @@ pub struct OcrConfiguration
     /// PDF больше (МБ) не скачивается - ошибка документа.
     /// PDF держится в памяти, пока распознается документ (суммаризация и проверка - по одному одновременно)
     pub max_pdf_mb: u64,
+    /// модель поиска наименования и штампа на первой странице (YOLO, ONNX с end2end): проверка наименования
+    /// распознает вырезку наименования отдельно, если по всей странице не совпало. Не задана - без вырезки.
+    /// Не загрузилась - ошибка запуска
+    pub title_detector: Option<std::path::PathBuf>,
 }
 
 impl Default for OcrConfiguration
 {
     fn default() -> Self
     {
-        Self { threads: 0, max_pdf_mb: 200 }
+        Self { threads: 0, max_pdf_mb: 200, title_detector: None }
     }
 }
 

@@ -204,7 +204,8 @@ impl SummarizationService
     {
         let (db_sender, db_receiver) = tokio::sync::mpsc::channel(16);
         start_database_service(db_receiver, &config.storage.database).await?;
-        let ocr = OcrEngine::new(config.ocr.threads())?;
+        let detector = config.ocr.title_detector.as_deref().map(ocr_core::TitleDetector::load).transpose()?;
+        let ocr = OcrEngine::new(config.ocr.threads(), detector)?;
         Ok(Self
         {
             publication_service,
@@ -580,6 +581,13 @@ impl SummarizationService
     pub async fn page_layout(&self, pdf: &PdfDocument, page: u32, cleanup: ocr_core::PageCleanup) -> anyhow::Result<ocr_core::PageLayout>
     {
         self.ocr.layout(pdf, page, cleanup).await
+    }
+
+    /// Распознанные вырезки наименования страницы (детектор `[ocr] title_detector`), рамки символов в долях
+    /// страницы. Без детектора - пусто
+    pub async fn title_layouts(&self, pdf: &PdfDocument, page: u32, cleanup: ocr_core::PageCleanup) -> anyhow::Result<Vec<ocr_core::PageLayout>>
+    {
+        self.ocr.title_layouts(pdf, page, cleanup).await
     }
 
     /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется.

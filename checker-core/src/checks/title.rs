@@ -62,7 +62,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
         }
     }
     // результат смотрит оператор: рамки символов для подсветки отличий, и заодно - текст по колонкам
-    let rects = if found.similarity < pass_from
+    let mut rects = if found.similarity < pass_from
     {
         match page_layout(model, card, pdf, cfg).await
         {
@@ -116,6 +116,19 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     {
         None
     };
+    // вырезка наименования, найденная детектором: штамп и соседние колонки в нее не попадают
+    if found.similarity < pass_from
+    {
+        if let Some((layout, normalized, better)) = title_crop(model, card, pdf, cfg, &expected, fail_below).await.filter(|(_, _, f)| f.similarity > found.similarity)
+        {
+            info!("Документ {}: наименование по вырезке совпадает на {:.1}% вместо {:.1}%", card.eo_number,
+                better.similarity * 100.0, found.similarity * 100.0);
+            raw_page = layout.text.clone();
+            page = normalized;
+            found = better;
+            rects = Some(PageRects { offsets: page.offsets.clone(), layout });
+        }
+    }
     // с какой похожести - мнение модели: совпадение в зоне наименования ниже `fail_below` - тоже (Tesseract потерял
     // строку наименования, а повтор в тексте ниже уже не ищется); вне зоны - только похожие
     let model_from = if found.in_zone && cfg.model_second_opinion { cfg.model_from_similarity.min(fail_below) } else { fail_below };
@@ -419,9 +432,10 @@ fn title(complex_name: &str) -> Option<&str>
     let mut lines = complex_name.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next()?;
     // вторая строка в скобках - статус ("вступило в силу ..."), а не наименование
+    let quotes = |c| c == '"' || c == '«' || c == '»' || c == ' ';
     let second = lines.next()
         .filter(|l| !l.starts_with('('))
-        .map(|t| t.trim_matches(|c| c == '"' || c == '«' || c == '»' || c == ' '))
+        .map(|t| t.trim_matches(quotes))
         .filter(|t| !t.is_empty());
     if second.is_some()
     {
@@ -604,6 +618,23 @@ async fn page_layout<T: PageModel>(model: &T, card: &PublicationDocumentCard, pd
 
 /// Очистка первой страницы перед распознаванием: штампы в рамке (`[checker.title.stamps]`), уголки вокруг
 /// наименования (`erase_corners`) и пыль скана (`speck_mm`)
+/// Лучшая из распознанных вырезок наименования (детектор): совпадение в вырезке - в зоне наименования
+async fn title_crop<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument, cfg: &TitleConfiguration, expected: &Normalized, acceptable: f32)
+    -> Option<(PageLayout, Normalized, Found)>
+{
+    let layouts = model.title_layouts(pdf, 1, cleanup(cfg)).await
+        .inspect_err(|e| warn!("Документ {}: вырезка наименования не распознана: {:#}", card.eo_number, e))
+        .ok()?;
+    layouts.into_iter()
+        .map(|layout|
+        {
+            let normalized = Normalized::new(&layout.text);
+            let found = find(&expected.chars, &normalized.chars, acceptable);
+            (layout, normalized, Found { in_zone: true, ..found })
+        })
+        .max_by(|a, b| a.2.similarity.total_cmp(&b.2.similarity))
+}
+
 fn cleanup(cfg: &TitleConfiguration) -> crate::PageCleanup
 {
     crate::PageCleanup { frames: frame_settings(cfg), speck_inch: cfg.speck_mm / 25.4, corners: cfg.erase_corners }
@@ -977,6 +1008,8 @@ mod tests
         // приказ министерства: третья строка - регистрация в Минюсте
         assert_eq!(title("Приказ Минтранса России от 05.11.2026 № 458\n \"Об утверждении Порядка\"\n(Зарегистрирован 23.11.2026 № 89235)"), Some("Об утверждении Порядка"));
         assert_eq!(title(""), None);
+        // скобки в самом наименовании остаются
+        assert_eq!(title("Приказ от 01.01.2026 № 1\n \"О перечне (списке) организаций (учреждений)\""), Some("О перечне (списке) организаций (учреждений)"));
     }
 
     /// в кэше испорченный текст, распознанная заново страница правильная
@@ -1247,6 +1280,15 @@ mod tests
             cleanup.apply(&mut image);
             ocr_core::layout_upright(&mut ocr_core::Tesseract::new()?, &image)
         }
+        /// детектор наименования - если задан TITLE_DETECTOR=<путь к .onnx>
+        async fn title_layouts(&self, pdf: &PdfDocument, page: u32, cleanup: crate::PageCleanup) -> anyhow::Result<Vec<crate::PageLayout>>
+        {
+            static DETECTOR: std::sync::LazyLock<Option<ocr_core::TitleDetector>> = std::sync::LazyLock::new(||
+                std::env::var("TITLE_DETECTOR").ok().filter(|p| !p.is_empty()).map(|path| ocr_core::TitleDetector::load(std::path::Path::new(&path)).unwrap()));
+            let Some(detector) = DETECTOR.as_ref() else { return Ok(Vec::new()) };
+            let mut image = pdf.render_gray(page, 300)?;
+            ocr_core::title_layouts(&mut ocr_core::Tesseract::new()?, detector, &mut image, &cleanup)
+        }
     }
 
     /// Текст страницы в кэше распознан не раскладкой Tesseract (моделью - до перехода на Tesseract или
@@ -1452,6 +1494,120 @@ mod tests
         }
     }
 
+    /// Набор данных для детектора YOLO (классы: 0 - наименование, 1 - штамп в рамке) по первым страницам документов
+    /// разных органов: YOLO_DIR=... YOLO_DAYS="05.03.2026 11.03.2026" [YOLO_LIMIT=200] [YOLO_PER_AUTHORITY=2].
+    /// Наименование - рамка его символов в раскладке Tesseract, только если совпало не меньше чем на 98%, штампы -
+    /// [`ocr_core::erase_frames`]. Не уверены (наименование < 98%) - в `manual/` с предложенной разметкой для правки.
+    /// `preview/` - страницы с нарисованными рамками для проверки глазами
+    #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: YOLO_DIR=... YOLO_DAYS=\"...\" cargo test -p checker-core --release export_yolo_dataset -- --ignored --nocapture"]
+    async fn export_yolo_dataset()
+    {
+        /// разрешение картинок набора: страница ~1240x1754, обучение на 1024
+        const DPI: u32 = 150;
+        let root = std::path::PathBuf::from(std::env::var("YOLO_DIR").unwrap());
+        let limit: usize = std::env::var("YOLO_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        let per_authority: usize = std::env::var("YOLO_PER_AUTHORITY").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        for dir in ["images/train", "images/val", "labels/train", "labels/val", "manual/images", "manual/labels", "preview"]
+        {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let service = publication_core::PortalService::create_reqwest_service(publication_core::test_configuration());
+        let mut cards = Vec::new();
+        let mut per: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for day in std::env::var("YOLO_DAYS").unwrap().split_whitespace()
+        {
+            let date = utilites::Date::parse(day).unwrap();
+            let Ok(found) = service.search_all_documents(&date).await else { println!("{day}: список не получен"); continue };
+            for card in found
+            {
+                let n = per.entry(card.signatory_authority_id.clone()).or_default();
+                if *n < per_authority && title(&card.complex_name).is_some()
+                {
+                    *n += 1;
+                    cards.push(card);
+                }
+            }
+        }
+        // равномерно по всем дням, а не первые по порядку
+        if cards.len() > limit
+        {
+            let all = std::mem::take(&mut cards);
+            cards = (0..limit).map(|i| all[i * all.len() / limit].clone()).collect();
+        }
+        println!("документов {}, органов {}", cards.len(), per.len());
+        /// запас вокруг рамки наименования: символы Tesseract облегают текст и срезают края букв
+        const TITLE_PAD_INCH: f32 = 0.05;
+        let cfg = TitleConfiguration::default();
+        let zone = TitleZone::new(&cfg);
+        let mut tesseract = ocr_core::Tesseract::new().unwrap();
+        let (mut auto, mut manual) = (0, 0);
+        for (i, card) in cards.iter().enumerate()
+        {
+            let eo = &card.eo_number;
+            let Ok(publication_core::PdfDownload::Loaded(data)) = service.get_pdf(card, 200 << 20).await else { println!("{eo}: PDF нет"); continue };
+            let Ok(pdf) = PdfDocument::open(data) else { continue };
+            let (Ok(mut page), Ok(small)) = (pdf.render_gray(1, 300), pdf.render_gray(1, DPI)) else { continue };
+            let (w, h) = (page.width as f32, page.height as f32);
+            // штампы в рамке: прямоугольники до очистки, раскладка - по очищенной странице (как в проверке)
+            let frames = ocr_core::erase_frames(&mut page, &frame_settings(&cfg).unwrap());
+            let mut rest = cleanup(&cfg);
+            rest.frames = None;
+            rest.apply(&mut page);
+            let Ok(layout) = ocr_core::layout_upright(&mut tesseract, &page) else { continue };
+            if layout.rotation != ocr_core::Rotation::None { println!("{eo}: повернута, пропуск"); continue }
+            // приписка о принятии закона есть только в карточке: для поиска рамки на странице ее отрезаем
+            let name = title(&card.complex_name).unwrap();
+            let name = ["(принят", "(одобрен", "(подписан"].iter().filter_map(|n| name.find(n)).min().map_or(name, |i| name[..i].trim_end());
+            let expected = Normalized::new(name);
+            let normalized = Normalized::new(&layout.text);
+            let found = locate(&expected, &normalized, &layout.text, &zone, cfg.warning_similarity[0]);
+            let rects = PageRects { offsets: normalized.offsets.clone(), layout };
+            let mut labels = String::new();
+            let mut boxes: Vec<(u8, [f32; 4])> = Vec::new();
+            if let Some(r) = rects.region((found.start, found.end)).filter(|_| found.similarity >= cfg.warning_similarity[0])
+            {
+                let (px, py) = (TITLE_PAD_INCH * 300.0 / w, TITLE_PAD_INCH * 300.0 / h);
+                boxes.push((0, [(r[0] - px).max(0.0), (r[1] - py).max(0.0), (r[2] + px).min(1.0), (r[3] + py).min(1.0)]));
+            }
+            boxes.extend(frames.iter().map(|f| (1, [f[0] as f32 / w, f[1] as f32 / h, (f[2] + 1) as f32 / w, (f[3] + 1) as f32 / h])));
+            for (class, [l, t, r, b]) in &boxes
+            {
+                let _ = writeln!(labels, "{class} {:.6} {:.6} {:.6} {:.6}", (l + r) / 2.0, (t + b) / 2.0, r - l, b - t);
+            }
+            let confident = found.similarity >= 0.98;
+            let (images, label_dir) = if !confident { manual += 1; ("manual/images", "manual/labels") }
+                else if i % 5 == 4 { auto += 1; ("images/val", "labels/val") } else { auto += 1; ("images/train", "labels/train") };
+            std::fs::write(root.join(format!("{images}/{eo}.png")), small.to_png().unwrap()).unwrap();
+            std::fs::write(root.join(format!("{label_dir}/{eo}.txt")), &labels).unwrap();
+            // проверка глазами: наименование - черная рамка, штамп - серая
+            let mut preview = small;
+            for (class, [l, t, r, b]) in &boxes
+            {
+                let (pw, ph) = (preview.width as f32, preview.height as f32);
+                let [l, t, r, b] = [l * pw, t * ph, r * pw, b * ph].map(|v| v as i64);
+                let ink = if *class == 0 { 0 } else { 140 };
+                for k in 0..4
+                {
+                    for x in l..=r { for y in [t - k, b + k] { set(&mut preview, x, y, ink) } }
+                    for y in t..=b { for x in [l - k, r + k] { set(&mut preview, x, y, ink) } }
+                }
+            }
+            std::fs::write(root.join(format!("preview/{}{eo}.png", if confident { "" } else { "manual_" })), preview.to_png().unwrap()).unwrap();
+            println!("{eo}: наименование {:.3}, штампов {}{}", found.similarity, frames.len(), if confident { "" } else { " -> manual" });
+        }
+        std::fs::write(root.join("data.yaml"), format!("path: {}\ntrain: images/train\nval: images/val\nnames:\n  0: title\n  1: stamp\n", root.display())).unwrap();
+        println!("ИТОГ: автоматически {auto}, на ручную разметку {manual}");
+
+        fn set(page: &mut ocr_core::GrayPage, x: i64, y: i64, v: u8)
+        {
+            if x >= 0 && y >= 0 && (x as u32) < page.width && (y as u32) < page.height
+            {
+                page.pixels[y as usize * page.width as usize + x as usize] = v;
+            }
+        }
+    }
+
     /// Наименования документов портала против первой страницы, распознанной Tesseract, без модели:
     /// CHECK_EO="0001202612010024 ..." (номера через пробел)
     #[tokio::test]
@@ -1541,6 +1697,39 @@ mod tests
         let diffs = differences(&expected.chars, &page.chars[found.start..found.end]);
         let shown = page.fragment(raw, (diffs[0].text.0 + found.start, diffs[0].text.1 + found.start), (found.start, found.end));
         assert_eq!(shown, "[6] распределении");
+    }
+
+    /// Штамп вклеен в строки наименования, вырезка детектора - без штампа: берется вырезка, рамки - ее символов
+    #[tokio::test]
+    async fn title_crop_replaces_glued_stamp()
+    {
+        struct Cropped(&'static str);
+        impl crate::PageModel for Cropped
+        {
+            async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
+            {
+                Ok("ПОСТАНОВЛЕНИЕ\nО внесении изменений в ЗАРЕГИСТРИРОВАНО некоторые акты\nПравительства № 12345 Российской Федерации\nВ соответствии".to_owned())
+            }
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
+            {
+                anyhow::bail!("без модели")
+            }
+            async fn title_layouts(&self, _: &PdfDocument, _: u32, _: crate::PageCleanup) -> anyhow::Result<Vec<PageLayout>>
+            {
+                let symbols = self.0.char_indices().enumerate()
+                    .map(|(i, (offset, _))| ocr_core::PageSymbol { offset: offset as u32, rect: [0.1 + i as f32 * 0.001, 0.2, 0.1 + i as f32 * 0.001 + 0.001, 0.22] })
+                    .collect();
+                Ok(vec![PageLayout { text: "ЗАРЕГИСТРИРОВАНО".to_owned(), symbols: Vec::new(), rotation: ocr_core::Rotation::None },
+                    PageLayout { text: self.0.to_owned(), symbols, rotation: ocr_core::Rotation::None }])
+            }
+        }
+        let cfg = TitleConfiguration { model_second_opinion: false, ..TitleConfiguration::default() };
+        let outcome = run(&Cropped("О внесении изменений в некоторые акты\nПравительства Российской Федерации"), &card(DECREE), &pdf(), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Passed, "{:?}", outcome.message);
+        // ошибка распознавания в вырезке: отличие с рамкой символа вырезки
+        let outcome = run(&Cropped("О внесении изменений в некоторые акты\nПравительства Российской Федерацни"), &card(DECREE), &pdf(), &cfg, false).await;
+        let Some(CheckDetails::Title { title_similarity, differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
+        assert!(*title_similarity > 0.95 && differences.len() == 1 && differences[0].page_rects.len() == 1, "{title_similarity} {differences:?}");
     }
 
     /// Tesseract потерял строку наименования: совпадение в зоне ниже `warning_similarity[0]` решает модель,

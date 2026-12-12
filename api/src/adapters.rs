@@ -29,4 +29,8 @@ impl PageModel for RecognizedPages
     {
         self.0.page_layout(pdf, page, cleanup).await
     }
+    async fn title_layouts(&self, pdf: &PdfDocument, page: u32, cleanup: checker_core::PageCleanup) -> anyhow::Result<Vec<PageLayout>>
+    {
+        self.0.title_layouts(pdf, page, cleanup).await
+    }
 }

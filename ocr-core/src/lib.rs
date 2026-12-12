@@ -2,15 +2,18 @@
 //!
 //! - [`PdfDocument`] - PDF документа, страницы в оттенках серого;
 //! - [`Tesseract`] - один экземпляр распознавания (не потокобезопасен);
-//! - [`OcrEngine`] - пул потоков с экземплярами Tesseract для сервиса
+//! - [`OcrEngine`] - пул потоков с экземплярами Tesseract для сервиса;
+//! - [`TitleDetector`] - поиск наименования и штампа на первой странице (YOLO, ONNX)
 
 mod columns;
+mod detector;
 mod engine;
 mod frames;
 mod orientation;
 mod pdf;
 mod tesseract;
 
+pub use detector::{DetectedClass, Detection, TitleDetector, title_layouts};
 pub use engine::OcrEngine;
 pub use frames::{FrameSettings, PageCleanup, despeckle, erase_frames};
 pub use orientation::{PageLayout, PageSymbol, Rotation, layout_upright, recognize_upright};

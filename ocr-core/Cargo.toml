@@ -13,6 +13,8 @@ tracing.workspace = true
 hayro = "0.9"
 # фрагменты страниц в PNG для модели (уже в дереве зависимостей, чистый Rust)
 zune-png = "0.5.2"
+# детектор наименования (ONNX): чистый Rust, собирается под musl статически, в отличие от onnxruntime
+tract-onnx = "0.23"
 
 [build-dependencies]
 pkg-config = "0.3"

@@ -8,7 +8,7 @@ use anyhow::{Context, anyhow};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::{GrayPage, PageCleanup, PageLayout, PdfDocument, Rotation, Tesseract, layout_upright, recognize_upright};
+use crate::{GrayPage, PageCleanup, PageLayout, PdfDocument, Rotation, Tesseract, TitleDetector, layout_upright, recognize_upright, title_layouts};
 
 /// разрешение отрисовки страниц: Tesseract рассчитан на 300 dpi, сканы портала в основном такие
 const OCR_DPI: u32 = 300;
@@ -26,6 +26,8 @@ enum Respond
     Text(oneshot::Sender<anyhow::Result<String>>),
     /// `cleanup` - очистка страницы перед распознаванием
     Layout(oneshot::Sender<anyhow::Result<PageLayout>>, PageCleanup),
+    /// вырезки наименования, найденные детектором ([`title_layouts`])
+    TitleCrops(oneshot::Sender<anyhow::Result<Vec<PageLayout>>>, PageCleanup),
 }
 
 /// Распознавание страниц PDF. Клонирование дешевое, все клоны работают с одним пулом.
@@ -35,25 +37,30 @@ pub struct OcrEngine
 {
     jobs: mpsc::Sender<Job>,
     threads: usize,
+    /// детектора нет - вырезок наименования нет
+    detector: Option<Arc<TitleDetector>>,
 }
 
 impl OcrEngine
 {
-    pub fn new(threads: usize) -> anyhow::Result<Self>
+    /// `detector` - поиск наименования на странице для [`Self::title_layouts`], общий для всех потоков
+    pub fn new(threads: usize, detector: Option<TitleDetector>) -> anyhow::Result<Self>
     {
+        let detector = detector.map(Arc::new);
         let threads = threads.max(1);
         let (jobs, receiver) = mpsc::channel::<Job>();
         let receiver = Arc::new(Mutex::new(receiver));
         for n in 0..threads
         {
             let receiver = Arc::clone(&receiver);
+            let detector = detector.clone();
             std::thread::Builder::new()
                 .name(format!("ocr-{}", n))
-                .spawn(move || worker(&receiver))
+                .spawn(move || worker(&receiver, detector.as_deref()))
                 .context("Не удалось запустить поток распознавания")?;
         }
-        info!("Распознавание страниц: Tesseract, потоков {}", threads);
-        Ok(Self { jobs, threads })
+        info!("Распознавание страниц: Tesseract, потоков {}, детектор наименования {}", threads, if detector.is_some() { "есть" } else { "нет" });
+        Ok(Self { jobs, threads, detector })
     }
 
     /// сколько страниц распознается одновременно
@@ -79,13 +86,26 @@ impl OcrEngine
         result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
     }
 
+    /// Распознанные вырезки наименования страницы ([`title_layouts`]), рамки символов в долях страницы.
+    /// Без детектора или если наименование не найдено - пусто
+    pub async fn title_layouts(&self, pdf: &PdfDocument, page: u32, cleanup: PageCleanup) -> anyhow::Result<Vec<PageLayout>>
+    {
+        if self.detector.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let (respond, result) = oneshot::channel();
+        self.send(pdf, page, Respond::TitleCrops(respond, cleanup))?;
+        result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
+    }
+
     fn send(&self, pdf: &PdfDocument, page: u32, respond: Respond) -> anyhow::Result<()>
     {
         self.jobs.send(Job { pdf: pdf.clone(), page, respond }).map_err(|_| anyhow!("Пул распознавания остановлен"))
     }
 }
 
-fn worker(receiver: &Mutex<mpsc::Receiver<Job>>)
+fn worker(receiver: &Mutex<mpsc::Receiver<Job>>, detector: Option<&TitleDetector>)
 {
     let mut tesseract: Option<Tesseract> = None;
     loop
@@ -122,6 +142,15 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>)
                     }
                     layout_upright(t, image)
                 });
+                let _ = respond.send(result);
+            }
+            Respond::TitleCrops(respond, cleanup) =>
+            {
+                let result = match detector
+                {
+                    Some(detector) => guarded(&mut tesseract, &job.pdf, job.page, |t, image| title_layouts(t, detector, image, &cleanup)),
+                    None => Ok(Vec::new()),
+                };
                 let _ = respond.send(result);
             }
         }
@@ -171,7 +200,7 @@ mod tests
     #[tokio::test]
     async fn recognizes_pdf_pages_in_parallel()
     {
-        let engine = OcrEngine::new(2).unwrap();
+        let engine = OcrEngine::new(2, None).unwrap();
         let (ccitt, jbig2) = (fixture("ccitt_page.pdf"), fixture("jbig2_page.pdf"));
         let (a, b, c) = tokio::join!(engine.recognize(&ccitt, 1), engine.recognize(&jbig2, 1), engine.recognize(&ccitt, 1));
         let (a, b, c) = (words(&a.unwrap()), words(&b.unwrap()), words(&c.unwrap()));
