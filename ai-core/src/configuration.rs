@@ -27,6 +27,10 @@ pub struct AiConfiguration
     /// или модель со схемой работают плохо)
     #[serde(default = "structured_output")]
     pub structured_output: bool,
+    /// сколько ждать недоступную llama (перезагрузка машины, загрузка модели), мин: запрос повторяется,
+    /// пока она не поднимется. 0 - не ждать, сразу ошибка
+    #[serde(default = "unavailable_wait_min")]
+    pub unavailable_wait_min: u64,
 }
 
 impl AiConfiguration
@@ -43,6 +47,7 @@ impl AiConfiguration
             fragment_tokens: fragment_tokens(),
             summary_repeat_penalty: None,
             structured_output: structured_output(),
+            unavailable_wait_min: unavailable_wait_min(),
         }
     }
 
@@ -74,6 +79,10 @@ fn parallel() -> usize
 fn structured_output() -> bool
 {
     true
+}
+fn unavailable_wait_min() -> u64
+{
+    30
 }
 fn fragment_tokens() -> usize
 {

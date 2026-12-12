@@ -374,11 +374,12 @@ class _MarksPainter extends CustomPainter
   {
     final fitted = applyBoxFit(BoxFit.contain, imageSize, size).destination;
     final page = Alignment.center.inscribe(fitted, Offset.zero & size);
-    final fill = Paint()..color = Colors.red.withValues(alpha: 0.18);
+    //полупрозрачные заливка и контур: штрихи букв под рамкой видны
+    final fill = Paint()..color = Colors.red.withValues(alpha: 0.08);
     final stroke = Paint()
-      ..color = Colors.red.shade700
+      ..color = Colors.red.shade700.withValues(alpha: 0.5)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5;
+      ..strokeWidth = 1;
     for (final m in marks)
     {
       //чуть шире символов: рамка не закрывает буквы
@@ -387,7 +388,7 @@ class _MarksPainter extends CustomPainter
         page.top + m.top * page.height,
         page.left + m.right * page.width,
         page.top + m.bottom * page.height,
-      ).inflate(2);
+      ).inflate(3);
       canvas.drawRect(rect, fill);
       canvas.drawRect(rect, stroke);
     }

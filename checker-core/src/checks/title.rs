@@ -77,7 +77,36 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
                     found = better;
                     Some(PageRects { offsets: page.offsets.clone(), layout: ordered })
                 }
-                None => page_rects(card, layout, &page),
+                None =>
+                {
+                    let normalized = Normalized::new(&layout.text);
+                    if normalized.chars == page.chars
+                    {
+                        Some(PageRects { layout, offsets: normalized.offsets })
+                    }
+                    else
+                    {
+                        // текст из кэша распознан не этой раскладкой: моделью (до перехода на Tesseract или
+                        // подстраховка страницы) - рамки к нему не подходят. Сравнение - по свежему тексту
+                        // Tesseract, если наименование в нем находится не хуже
+                        let fresh = find(&expected.chars, &normalized.chars, fail_below);
+                        if fresh.similarity >= found.similarity
+                        {
+                            info!("Документ {}: текст первой страницы из кэша не совпал с раскладкой Tesseract, наименование \
+                                сравнивается по раскладке: {:.1}% вместо {:.1}%", card.eo_number, fresh.similarity * 100.0, found.similarity * 100.0);
+                            raw_page = layout.text.clone();
+                            found = fresh;
+                            page = normalized;
+                            Some(PageRects { layout, offsets: page.offsets.clone() })
+                        }
+                        else
+                        {
+                            warn!("Документ {}: в раскладке Tesseract наименование совпадает хуже, чем в тексте из кэша ({:.1}% против {:.1}%), \
+                                отличия без рамок", card.eo_number, fresh.similarity * 100.0, found.similarity * 100.0);
+                            None
+                        }
+                    }
+                }
             },
             None => None,
         }
@@ -556,12 +585,11 @@ struct PageRects
     offsets: Vec<usize>,
 }
 
-/// Рамки символов первой страницы - от распознавания Tesseract. Страница из кэша, распознанная
-/// моделью-подстраховкой, - рамок нет
+/// Рамки символов первой страницы - от распознавания Tesseract. Без них отличия показываются без подсветки
 async fn page_layout<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument) -> Option<PageLayout>
 {
     model.page_layout(pdf, 1).await
-        .inspect_err(|e| tracing::debug!("Документ {}: рамки символов первой страницы не получены: {:#}", card.eo_number, e))
+        .inspect_err(|e| warn!("Документ {}: рамки символов первой страницы не получены: {:#}", card.eo_number, e))
         .ok()
 }
 
@@ -572,19 +600,6 @@ fn by_columns(layout: &PageLayout, expected: &Normalized, acceptable: f32) -> Op
     let normalized = Normalized::new(&ordered.text);
     let found = find(&expected.chars, &normalized.chars, acceptable);
     Some((ordered, normalized, found))
-}
-
-/// Рамки для отличий, найденных в тексте `page` (кэш или распознавание): годятся, только если
-/// нормализованный текст раскладки тот же
-fn page_rects(card: &PublicationDocumentCard, layout: PageLayout, page: &Normalized) -> Option<PageRects>
-{
-    let normalized = Normalized::new(&layout.text);
-    if normalized.chars != page.chars
-    {
-        warn!("Документ {}: текст первой страницы с рамками символов не совпал с текстом сравнения, отличия без рамок", card.eo_number);
-        return None;
-    }
-    Some(PageRects { layout, offsets: normalized.offsets })
 }
 
 impl PageRects
@@ -1142,16 +1157,48 @@ mod tests
         }
     }
 
+    /// Текст страницы в кэше распознан не раскладкой Tesseract (моделью - до перехода на Tesseract или
+    /// подстраховка): размечен markdown и со штампом, которого в раскладке нет
+    struct CachedByModel;
+    impl crate::PageModel for CachedByModel
+    {
+        async fn page_text(&self, card: &PublicationDocumentCard, pdf: &PdfDocument, page: u32, fresh: bool) -> anyhow::Result<String>
+        {
+            Ok(format!("**Документ подписан электронной подписью**\n\n{}", TesseractPages.page_text(card, pdf, page, fresh).await?))
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
+        {
+            anyhow::bail!("без модели")
+        }
+        async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<crate::PageLayout>
+        {
+            TesseractPages.page_layout(pdf, page).await
+        }
+    }
+
+    const LOCATED_CARD: &str = "Распоряжение Президента Российской Федерации от 01.12.2026 № 1\n \"О признании утратившим силу пункта 35 \
+        перечня российских кредитных организаций, в отношении которых установлен запрет на сделки (операции) с акциями, \
+        долями (вкладами), составляющими их уставные капиталы, утвержденногоо распоряжением Президента Российской \
+        Федерации от 26 октября 2022 г. № 357-рп\"";
+
     /// Рамки отличий на изображении: настоящий скан (распоряжение), в карточке «35» вместо «34» и лишняя «о»
     #[tokio::test]
     async fn differences_are_located_on_page()
     {
-        const CARD: &str = "Распоряжение Президента Российской Федерации от 01.12.2026 № 1\n \"О признании утратившим силу пункта 35 \
-            перечня российских кредитных организаций, в отношении которых установлен запрет на сделки (операции) с акциями, \
-            долями (вкладами), составляющими их уставные капиталы, утвержденногоо распоряжением Президента Российской \
-            Федерации от 26 октября 2022 г. № 357-рп\"";
+        assert_located(&TesseractPages).await;
+    }
+
+    /// Текст из кэша не совпадает с раскладкой (распознан моделью) - сравнение по раскладке, рамки есть
+    #[tokio::test]
+    async fn differences_are_located_when_cache_is_from_model()
+    {
+        assert_located(&CachedByModel).await;
+    }
+
+    async fn assert_located(model: &impl crate::PageModel)
+    {
         let cfg = TitleConfiguration { warning_similarity: [0.75, 0.999], model_second_opinion: false, ..TitleConfiguration::default() };
-        let outcome = run(&TesseractPages, &card(CARD), &pdf(), &cfg, false).await;
+        let outcome = run(model, &card(LOCATED_CARD), &pdf(), &cfg, false).await;
         assert_eq!(outcome.status, CheckStatus::Warning, "{:?}", outcome.message);
         let Some(CheckDetails::Title { differences, .. }) = &outcome.details else { panic!("{:?}", outcome.details) };
         let shown: Vec<_> = differences.iter().map(|d| (d.card.as_str(), d.page.as_str(), &d.page_rects)).collect();

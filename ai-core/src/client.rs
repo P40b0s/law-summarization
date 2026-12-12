@@ -1,9 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use reqwest::Client;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::{configuration::AiConfiguration, scheduler::{HighPrioritySession, Priority, PriorityGate}};
 
@@ -85,6 +85,22 @@ pub struct Completion
     /// ответ обрезан по `max_tokens`
     pub truncated: bool,
     pub usage: Usage,
+}
+
+/// период повтора запроса, пока llama недоступна
+const UNAVAILABLE_RETRY: Duration = Duration::from_secs(15);
+
+/// llama не готова отвечать: 503 - загружает модель после старта, 502/504 - прокси перед ней не достучался
+fn is_unavailable(status: reqwest::StatusCode) -> bool
+{
+    matches!(status, reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::GATEWAY_TIMEOUT)
+}
+
+/// llama недоступна по сети: не подключиться или соединение оборвалось (машина перезагружается).
+/// Таймаут ответа сюда не входит - модель работает, но долго, повтор только удвоит ожидание
+fn is_connection_lost(e: &reqwest::Error) -> bool
+{
+    e.is_connect() || (e.is_request() && !e.is_timeout())
 }
 
 /// AI сервис для отправки запросов к OpenAI-подобному API.
@@ -225,12 +241,35 @@ impl AiService {
     {
         let _slot = self.inner.gate.acquire(self.priority).await;
         let url = format!("{}/v1/chat/completions", self.inner.configuration.url);
-        let response = self.inner.client
-            .post(&url)
-            .json(request)
-            .send()
-            .await
-            .context("Failed to send request to AI API")?;
+        let wait = Duration::from_secs(self.inner.configuration.unavailable_wait_min.saturating_mul(60));
+        let started = Instant::now();
+        let mut unavailable_since: Option<Instant> = None;
+        let response = loop {
+            // llama недоступна (перезагрузка машины, загрузка модели - 503): запрос повторяется, пока она не
+            // поднимется, но не дольше ai.unavailable_wait_min. Слот держится - остальные запросы ждут в очереди
+            let reason = match self.inner.client.post(&url).json(request).send().await {
+                Ok(response) if is_unavailable(response.status()) => {
+                    let status = response.status();
+                    format!("{}: {}", status, response.text().await.unwrap_or_default().trim())
+                }
+                Ok(response) => break response,
+                Err(e) if is_connection_lost(&e) => format!("{:#}", anyhow::Error::from(e)),
+                Err(e) => return Err(e).context("Failed to send request to AI API"),
+            };
+            if started.elapsed() + UNAVAILABLE_RETRY > wait {
+                return Err(anyhow!("llama недоступна {} сек (ai.unavailable_wait_min = {}): {}",
+                    started.elapsed().as_secs(), self.inner.configuration.unavailable_wait_min, reason));
+            }
+            if unavailable_since.is_none() {
+                warn!("llama недоступна, запрос повторяется каждые {} сек до {} мин: {}",
+                    UNAVAILABLE_RETRY.as_secs(), self.inner.configuration.unavailable_wait_min, reason);
+                unavailable_since = Some(Instant::now());
+            }
+            tokio::time::sleep(UNAVAILABLE_RETRY).await;
+        };
+        if let Some(since) = unavailable_since {
+            info!("llama снова доступна, ожидание {} сек", since.elapsed().as_secs());
+        }
 
         let status = response.status();
         if !status.is_success() {
