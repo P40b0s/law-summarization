@@ -150,7 +150,7 @@ jobs:
         run: flutter build windows --release --build-name ${{ env.VERSION }} --build-number ${{ github.run_number }}
 
       # config.toml из пакета: у установленного клиента лежит в current\ и заменяется при обновлении,
-      # пользователь меняет адрес в config.toml корня установки (%LOCALAPPDATA%\LawClient\), он перекрывает этот.
+      # настройки пользователя - в %APPDATA%\LawClient\config.toml (переживает обновление и переустановку), он перекрывает этот.
       # Адрес по умолчанию - переменная репозитория CLIENT_SERVER_URL (Settings -> Variables)
       - name: Add client config
         shell: pwsh
@@ -159,7 +159,7 @@ jobs:
         run: |
           @"
           # адрес сервера суммаризации. Из пакета релиза, заменяется при обновлении: свой адрес и настройки -
-          # в %LOCALAPPDATA%\LawClient\config.toml (для portable - config.toml рядом с Update.exe)
+          # в %APPDATA%\LawClient\config.toml (для portable - config.toml рядом с Update.exe)
           server_url = "$env:SERVER_URL"
           "@ | Set-Content -Encoding utf8 build/windows/x64/runner/Release/config.toml
 

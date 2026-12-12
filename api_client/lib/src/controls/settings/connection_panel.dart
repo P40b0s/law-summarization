@@ -4,7 +4,7 @@ import 'package:api_client/src/controls/settings/settings_panel.dart';
 import 'package:flutter/material.dart';
 
 ///Вкладка «Подключение» окна настроек: адрес сервера в config.toml клиента (у установленного клиента -
-///в корне установки, обновление его не трогает). Читается при запуске: после сохранения нужен перезапуск
+///в %APPDATA%\LawClient\, обновление и переустановка его не трогают). Читается при запуске: после сохранения нужен перезапуск
 class ConnectionPanel extends StatefulWidget
 {
   const ConnectionPanel({super.key});

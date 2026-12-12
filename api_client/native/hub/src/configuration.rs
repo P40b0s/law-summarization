@@ -101,26 +101,45 @@ impl ThemeKind
 struct ConfigFiles
 {
     paths: Vec<PathBuf>,
-    /// клиент установлен через Velopack: исполняемый файл в `<корень>\current\`, в корне - `Update.exe`
+    /// клиент установлен через Velopack: изменения всегда пишутся в последний файл, даже если его еще нет
     installed: bool,
 }
 
-/// - установленный клиент: `current\config.toml` из пакета релиза (адрес сервера; `current` заменяется
-///   при обновлении целиком), затем `<корень установки>\config.toml` - настройки пользователя, сохраняются при обновлении.
+/// `--packId` из `vpk pack` (release.yml): имя каталога установки и каталога настроек в `%APPDATA%`
+const PACK_ID: &str = "LawClient";
+
+/// - установленный клиент (исполняемый файл в `<корень>\current\`, в корне - `Update.exe`):
+///   `current\config.toml` из пакета релиза (адрес сервера по умолчанию; `current` заменяется при обновлении целиком),
+///   затем `<корень>\config.toml`, затем `%APPDATA%\LawClient\config.toml` - настройки пользователя.
+///   Корень установки не годится для записи: обновление его не трогает, но повторный запуск Setup.exe
+///   (переустановка/восстановление) пересоздает каталог установки целиком. `%APPDATA%` не трогают ни обновление,
+///   ни переустановка, ни удаление. `<корень>\config.toml` только читается - там настройки старых версий.
+///   Portable (`.portable` в корне) пишет в корень: настройки переносятся вместе с папкой.
 ///   `./config.toml` не читается: рабочая директория установленного клиента - `current`;
 /// - иначе: рядом с исполняемым файлом, затем `./config.toml` (`flutter run` из `api_client`)
 fn config_files() -> ConfigFiles
 {
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     let root = exe_dir.as_deref().and_then(Path::parent).filter(|root| root.join("Update.exe").is_file());
-    let last = root.map_or_else(|| PathBuf::from("config.toml"), |root| root.join("config.toml"));
-    let installed = root.is_some();
-    ConfigFiles { paths: exe_dir.map(|dir| dir.join("config.toml")).into_iter().chain(std::iter::once(last)).collect(), installed }
+    let mut paths: Vec<PathBuf> = exe_dir.as_deref().map(|dir| dir.join("config.toml")).into_iter().collect();
+    match root
+    {
+        None => paths.push(PathBuf::from("config.toml")),
+        Some(root) =>
+        {
+            paths.push(root.join("config.toml"));
+            if !root.join(".portable").exists()
+            {
+                paths.extend(std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join(PACK_ID).join("config.toml")));
+            }
+        },
+    }
+    ConfigFiles { paths, installed: root.is_some() }
 }
 
-/// Куда записывать: установленный клиент - всегда в корень установки (файл с одной секцией `[ui]` дополняет
-/// конфигурацию из пакета). Иначе существующий файл с наибольшим приоритетом (иначе запись перекрылась бы
-/// при чтении), если файлов нет - новый рядом с исполняемым файлом
+/// Куда записывать: установленный клиент - всегда в последний файл (`%APPDATA%`, у portable - корень): файл
+/// с одной секцией `[ui]` дополняет конфигурацию из пакета. Иначе существующий файл с наибольшим приоритетом
+/// (иначе запись перекрылась бы при чтении), если файлов нет - новый рядом с исполняемым файлом
 fn writable_path() -> PathBuf
 {
     let ConfigFiles { mut paths, installed } = config_files();
@@ -135,7 +154,7 @@ pub async fn save_ui(ui: UiConfiguration) -> anyhow::Result<()>
     edit_file(|document| write_ui(document, ui)).await.map(|_| ())
 }
 
-/// Записывает `server_url` в config.toml клиента (у установленного - в корень установки, сохраняется при обновлении).
+/// Записывает `server_url` в config.toml клиента (у установленного - в `%APPDATA%\LawClient\`, сохраняется при обновлении).
 /// Адрес проверяется, применяется после перезапуска клиента. Возвращает файл, в который записан адрес
 pub async fn save_server_url(url: &str) -> anyhow::Result<PathBuf>
 {
@@ -157,6 +176,11 @@ pub fn writable_file() -> PathBuf
 async fn edit_file(edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>) -> anyhow::Result<PathBuf>
 {
     let path = writable_path();
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+    {
+        // %APPDATA%\LawClient\ при первой записи еще нет
+        tokio::fs::create_dir_all(dir).await.with_context(|| format!("Не удалось создать {}", dir.display()))?;
+    }
     let text = match tokio::fs::read_to_string(&path).await
     {
         Ok(text) => text,
