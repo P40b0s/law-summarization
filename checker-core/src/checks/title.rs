@@ -36,7 +36,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
         Ok(text) => text,
         Err(e) => return Outcome::new(CheckKind::Title, CheckStatus::Error, Some(format!("Не удалось распознать первую страницу: {:#}", e)), None),
     };
-    let expected = Normalized::new(title);
+    let expected = Normalized::card(title);
     let zone = TitleZone::new(cfg);
     let mut page = Normalized::new(&raw_page);
     let [fail_below, pass_from] = cfg.warning_similarity;
@@ -135,6 +135,9 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     // отличия ищутся только у похожих наименований, у чужого документа отличается все
     let found_differences = if found.similarity < 1.0 && found.similarity >= model_from
     {
+        // начала или хвоста наименования карточки на странице нет - совпадение без соседнего текста страницы
+        let (from, to) = missing_edges(&expected.chars, &page.chars[found.start..found.end]);
+        (found.start, found.end) = (found.start + from, found.start + to);
         differences(&expected.chars, &page.chars[found.start..found.end])
     }
     else
@@ -457,6 +460,38 @@ fn parse_words_date(text: &str) -> Option<NaiveDate>
     NaiveDate::from_ymd_opt(year, month, day)
 }
 
+/// римская `III` в наименовании карточки ([`Normalized::card`]): совпадает с `ш`
+const ROMAN_III: char = '\u{E003}';
+/// римская `II` в наименовании карточки: совпадает с `п`
+const ROMAN_II: char = '\u{E002}';
+
+/// Отдельно стоящие латинские `III` или `II` с позиции `offset`: (длина в байтах, символ сравнения)
+fn roman_token(text: &str, offset: usize) -> Option<(usize, char)>
+{
+    let alnum_before = text[..offset].chars().next_back().is_some_and(char::is_alphanumeric);
+    [("III", ROMAN_III), ("II", ROMAN_II)].into_iter()
+        .find(|(token, _)| !alnum_before && text[offset..].starts_with(token)
+            && !text[offset + token.len()..].chars().next().is_some_and(char::is_alphanumeric))
+        .map(|(token, mark)| (token.len(), mark))
+}
+
+/// Символ наименования карточки `card` совпадает с символом страницы `page`. Римские цифры: Tesseract распознает
+/// только русский язык, латинскую `I` читает как `1`, `l`, `Г`, `Т`, `І`, `V` - как `У`, `III` - `Ш`, `II` - `П`
+/// (`X` и так приводится к `х`). Только со стороны карточки: в ней латинская `i` - почти всегда римская цифра,
+/// а русские слова страницы с `г`, `ш`, `п` от этого не меняются
+#[inline]
+fn same(card: char, page: char) -> bool
+{
+    card == page || match card
+    {
+        'i' => matches!(page, '1' | 'l' | 'г' | 'т' | 'і'),
+        'v' => page == 'у',
+        ROMAN_III => page == 'ш',
+        ROMAN_II => page == 'п',
+        _ => false,
+    }
+}
+
 #[inline]
 fn normalize_char(c: char) -> Option<char>
 {
@@ -522,7 +557,20 @@ struct Normalized
 
 impl Normalized
 {
+    /// Текст страницы
     fn new(text: &str) -> Self
+    {
+        Self::build(text, false)
+    }
+
+    /// Наименование из карточки: отдельные римские `III` и `II` - один символ ([`ROMAN_III`], [`ROMAN_II`]),
+    /// Tesseract (только русский язык) читает их как `Ш` и `П`
+    fn card(text: &str) -> Self
+    {
+        Self::build(text, true)
+    }
+
+    fn build(text: &str, roman: bool) -> Self
     {
         let mut chars = Vec::with_capacity(text.len() / 2);
         let mut offsets = Vec::with_capacity(text.len() / 2);
@@ -543,6 +591,7 @@ impl Normalized
                 // тег без индекса после цифры: содержимое остается, тег вырезается
                 ["<sup>", "</sup>"].into_iter().find(|tag| text[offset..].get(..tag.len()).is_some_and(|t| t.eq_ignore_ascii_case(tag))).map(str::len)
             };
+            let skip = skip.or_else(|| if roman { roman_token(text, offset).map(|(len, mark)| { chars.push(mark); offsets.push(offset); len }) } else { None });
             if let Some(len) = skip
             {
                 let end = offset + len;
@@ -855,7 +904,7 @@ fn find(pattern: &[char], text: &[char], acceptable: f32) -> Found
         for i in 1..=pattern.len()
         {
             let up = col[i];
-            let replace = (diag.0 + usize::from(pattern[i - 1] != t), diag.1);
+            let replace = (diag.0 + usize::from(!same(pattern[i - 1], t)), diag.1);
             let insert = (col[i - 1].0 + 1, col[i - 1].1);
             let delete = (up.0 + 1, up.1);
             col[i] = if replace.0 <= insert.0 && replace.0 <= delete.0 { replace } else if delete.0 <= insert.0 { delete } else { insert };
@@ -878,6 +927,37 @@ fn find(pattern: &[char], text: &[char], acceptable: f32) -> Found
     Found { similarity: 1.0 - distance as f32 / pattern.len() as f32, start, end, in_zone: false }
 }
 
+/// отличие на краю наименования от стольких символов карточки - пропуск
+const MISSING_EDGE: usize = 8;
+/// столько символов подряд совпало - наименование на странице точно здесь (случайные совпадения букв короче)
+const SOLID_RUN: usize = 4;
+
+/// Начала или хвоста наименования карточки на странице нет (приписка портала «(принят ..., подписан ...)»): выравнивание
+/// сопоставляет его с соседним текстом страницы - случайные совпадения букв дешевле пропуска, и выделение уезжает
+/// на следующие строки («Статья 1. Внести ...»). Совпадение обрезается по первой и последней серии из [`SOLID_RUN`]
+/// совпавших символов, если за ней остается не меньше [`MISSING_EDGE`] символов карточки - они пропуск.
+/// Возвращает новые границы во фрагменте `text`
+fn missing_edges(pattern: &[char], text: &[char]) -> (usize, usize)
+{
+    let (mut pi, mut ti, mut run) = (0, 0, 0);
+    // (символов карточки, символов страницы) до начала первой и после конца последней серии
+    let (mut first, mut last): (Option<(usize, usize)>, Option<(usize, usize)>) = (None, None);
+    for (same, dp, dt) in alignment(pattern, text)
+    {
+        pi += dp;
+        ti += dt;
+        run = if same { run + 1 } else { 0 };
+        if run >= SOLID_RUN
+        {
+            first.get_or_insert((pi - run, ti - run));
+            last = Some((pi, ti));
+        }
+    }
+    let from = first.filter(|&(p, _)| p >= MISSING_EDGE).map_or(0, |(_, t)| t);
+    let to = last.filter(|&(p, _)| pattern.len() - p >= MISSING_EDGE).map_or(text.len(), |(_, t)| t);
+    if from < to { (from, to) } else { (0, text.len()) }
+}
+
 /// Отличие: диапазоны символов в наименовании и во фрагменте страницы (пустой - символы отсутствуют)
 #[derive(Debug, PartialEq)]
 struct Difference
@@ -886,8 +966,8 @@ struct Difference
     text: (usize, usize),
 }
 
-/// Отличия `pattern` от `text` по выравниванию Левенштейна, близкие отличия объединяются
-fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
+/// Выравнивание Левенштейна `pattern` и `text` по порядку: (символы совпали, символов карточки, символов страницы)
+fn alignment(pattern: &[char], text: &[char]) -> Vec<(bool, usize, usize)>
 {
     let (n, m) = (pattern.len(), text.len());
     let width = m + 1;
@@ -898,7 +978,7 @@ fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
     {
         for j in 1..=m
         {
-            let replace = d[(i - 1) * width + j - 1] + u32::from(pattern[i - 1] != text[j - 1]);
+            let replace = d[(i - 1) * width + j - 1] + u32::from(!same(pattern[i - 1], text[j - 1]));
             d[i * width + j] = replace.min(d[(i - 1) * width + j] + 1).min(d[i * width + j - 1] + 1);
         }
     }
@@ -908,9 +988,9 @@ fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
     while i > 0 || j > 0
     {
         let here = d[i * width + j];
-        if i > 0 && j > 0 && here == d[(i - 1) * width + j - 1] + u32::from(pattern[i - 1] != text[j - 1])
+        if i > 0 && j > 0 && here == d[(i - 1) * width + j - 1] + u32::from(!same(pattern[i - 1], text[j - 1]))
         {
-            ops.push((pattern[i - 1] == text[j - 1], 1, 1));
+            ops.push((same(pattern[i - 1], text[j - 1]), 1, 1));
             i -= 1;
             j -= 1;
         }
@@ -925,9 +1005,16 @@ fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
             j -= 1;
         }
     }
+    ops.reverse();
+    ops
+}
+
+/// Отличия `pattern` от `text` по выравниванию Левенштейна, близкие отличия объединяются
+fn differences(pattern: &[char], text: &[char]) -> Vec<Difference>
+{
     let mut result: Vec<Difference> = Vec::new();
     let (mut pi, mut ti) = (0, 0);
-    for (same, dp, dt) in ops.into_iter().rev()
+    for (same, dp, dt) in alignment(pattern, text)
     {
         if !same
         {
@@ -1566,7 +1653,7 @@ mod tests
             // приписка о принятии закона есть только в карточке: для поиска рамки на странице ее отрезаем
             let name = title(&card.complex_name).unwrap();
             let name = ["(принят", "(одобрен", "(подписан"].iter().filter_map(|n| name.find(n)).min().map_or(name, |i| name[..i].trim_end());
-            let expected = Normalized::new(name);
+            let expected = Normalized::card(name);
             let normalized = Normalized::new(&layout.text);
             let found = locate(&expected, &normalized, &layout.text, &zone, cfg.warning_similarity[0]);
             let rects = PageRects { offsets: normalized.offsets.clone(), layout };
@@ -1636,7 +1723,7 @@ mod tests
             // текст по колонкам (штамп рядом с наименованием): сколько было бы без них
             if let (Some(title), Ok(layout)) = (title(&card.complex_name), TesseractPages.page_layout(&pdf, 1, cleanup(&cfg)).await)
             {
-                let expected = Normalized::new(title);
+                let expected = Normalized::card(title);
                 let plain = find(&expected.chars, &Normalized::new(&layout.text).chars, cfg.warning_similarity[0]).similarity;
                 let columns = by_columns(&layout, &expected, &TitleZone::new(&cfg), cfg.warning_similarity[0]).map(|(_, _, f)| f.similarity);
                 println!("{eo}: по строкам {plain:.4}, по колонкам {columns:?}");
@@ -1704,6 +1791,42 @@ mod tests
         let diffs = differences(&expected.chars, &page.chars[found.start..found.end]);
         let shown = page.fragment(raw, (diffs[0].text.0 + found.start, diffs[0].text.1 + found.start), (found.start, found.end));
         assert_eq!(shown, "[6] распределении");
+    }
+
+    /// Римские цифры карточки и как их читает Tesseract (только русский): `I` - `Г`/`1`, `III` - `Ш`, `V` - `У`;
+    /// русские слова страницы не затронуты
+    #[test]
+    fn roman_numerals_match_russian_ocr()
+    {
+        let similarity = |card: &str, page: &str|
+        {
+            let (card, page) = (Normalized::card(card), Normalized::new(page));
+            find(&card.chars, &page.chars, 0.5).similarity
+        };
+        let card = "селище Околица I\", III тыс. до н.э., 2–ая пол. I тыс. н.э.";
+        assert!(similarity(card, "селище Околица 1›, Ш тыс. до н.э., 2—ая пол. Г тыс. н.э.") == 1.0);
+        assert!(similarity("Глава IV и раздел II", "Глава ГУ и раздел П") == 1.0);
+        // буква «ш» в карточке - не римская цифра: «III» на странице ей не равно, и наоборот кириллица не латиница
+        assert!(similarity("школа", "Шкала") < 1.0);
+        assert!(similarity("Пункт III", "Пункт ПП") < 1.0);
+        // III внутри латинского слова - не цифра
+        assert_eq!(Normalized::card("IIIrd").chars.len(), 5);
+    }
+
+    /// Хвоста карточки на странице нет: отличие - пропуск, а не соседний текст страницы
+    #[test]
+    fn missing_tail_is_not_matched_to_next_lines()
+    {
+        let card = normalize("О внесении изменения в статью 1 Закона (принят Законодательным Собранием 04.03.2026, подписан Губернатором 06.03.2026)");
+        let page = normalize("ЗАКОН\nО внесении изменения в статью 1 Закона\nПринят Законодательным Собранием 4 марта 2026 года\nСтатья 1\nВнести в пункт 2 статьи 1 изменение");
+        let found = find(&card, &page, 0.5);
+        let (from, to) = missing_edges(&card, &page[found.start..found.end]);
+        let kept: String = page[found.start + from..found.start + to].iter().collect();
+        assert!(kept.ends_with("2026") && !kept.contains("статья1"), "{kept}");
+        // ошибка распознавания в конце - не пропуск
+        let card = normalize("О внесении изменений в акты Правительства Российской Федерации");
+        let page = normalize("О внесении изменений в акты Правительства Российской Федерацни");
+        assert_eq!(missing_edges(&card, &page), (0, page.len()));
     }
 
     /// Строка с постановляющим словом не входит в зону: в карточке длиннее (название изменяемого акта), отличия -
