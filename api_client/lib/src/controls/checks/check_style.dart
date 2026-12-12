@@ -1,4 +1,5 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/providers/checks_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
@@ -62,7 +63,7 @@ Widget reportStatusIcon(CheckReport report)
   {
     ReportStatus.queued => const Icon(Icons.schedule, color: Colors.grey),
     ReportStatus.running => const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 3)),
-    ReportStatus.done => report.problems > 0
+    ReportStatus.done => openProblems(report) > 0
       ? const Icon(Icons.report_problem, color: Colors.orange)
       : const Icon(Icons.check_circle, color: Colors.green),
     ReportStatus.failed => const Icon(Icons.error_outline, color: Colors.red),
@@ -228,7 +229,7 @@ class ReportStats extends StatelessWidget
   Widget build(BuildContext context)
   {
     final scheme = Theme.of(context).colorScheme;
-    final problems = report.problems;
+    final problems = openProblems(report);
     return Wrap(
       spacing: 8,
       runSpacing: 6,
@@ -252,7 +253,9 @@ class ReportStats extends StatelessWidget
         _Stat(
           icon: problems > 0 ? Icons.report_problem : Icons.check_circle_outline,
           label: 'С проблемами',
-          hint: 'Документов, у которых хотя бы одна проверка не пройдена',
+          hint: report.verified > 0
+            ? 'Документов, у которых хотя бы одна проверка не пройдена, без сверенных оператором (сверено: ${_count.format(report.verified)})'
+            : 'Документов, у которых хотя бы одна проверка не пройдена',
           value: _count.format(problems),
           compact: compact,
           color: problems > 0 ? scheme.error : Colors.green.shade700,

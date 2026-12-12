@@ -7,6 +7,8 @@ mod checks;
 pub use checks::*;
 mod settings;
 pub use settings::*;
+mod ui;
+pub use ui::*;
 
 
 #[derive(Deserialize, Serialize, Clone, DartSignal)]

@@ -1,5 +1,6 @@
 //! Проверки документа. Вид проверки - `CheckKind`, диспетчеризация через `match` без динамических трейтов
 pub mod blank_pages;
+pub mod spelling;
 pub mod title;
 
 use shared::{CheckDetails, CheckKind, CheckStatus};

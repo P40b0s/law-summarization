@@ -19,7 +19,7 @@ use shared::{CheckDetails, CheckKind, CheckStatus, TitleDifference, TitleModelVe
 use std::fmt::Write;
 use tracing::{info, warn};
 
-use crate::{PageLayout, PageModel, PdfDocument, checks::Outcome, configuration::TitleConfiguration};
+use crate::{PageLayout, PageModel, PdfDocument, checks::{Outcome, spelling}, configuration::TitleConfiguration};
 
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 
@@ -95,6 +95,8 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     {
         Vec::new()
     };
+    // места отличий в наименовании карточки - по ним ищутся слова не из словаря
+    let card_spans: Vec<(usize, usize)> = found_differences.iter().map(|d| expected.span(title, d.pattern)).collect();
     let differences = found_differences.into_iter()
         .map(|d|
         {
@@ -115,8 +117,12 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
         return Outcome::new(CheckKind::Title, CheckStatus::Passed, None, details(differences, None));
     }
     // вниз до десятых: одна опечатка в длинном наименовании не должна выглядеть как 100%
+    // слова карточки не из словаря: подсказка модели и оператору, статус по-прежнему решает модель
+    spelling::load().await;
+    let unknown = spelling::unknown_words(title, &card_spans);
     let mut message = format!("Наименование совпадает с первой страницей на {}%", (similarity * 1000.0).floor() / 10.0);
     write_differences(&mut message, &differences);
+    write_unknown(&mut message, &unknown);
     if similarity < fail_below || !cfg.model_second_opinion
     {
         let status = if similarity < fail_below { CheckStatus::Failed } else { CheckStatus::Warning };
@@ -124,7 +130,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
     }
     // блок наименования на странице - модели показывается он, крупно, а не вся страница
     let region = rects.as_ref().and_then(|r| r.region((found.start, found.end)).map(|rect| (rect, r.layout.rotation)));
-    match model_verdict(model, card, pdf, region, title, &differences).await
+    match model_verdict(model, card, pdf, region, title, &differences, &unknown).await
     {
         Ok(verdict) if verdict.matches =>
         {
@@ -135,6 +141,7 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
         {
             let mut message = String::from("Модель по изображению страницы: наименование не совпадает с карточкой");
             write_differences(&mut message, if verdict.differences.is_empty() { &differences } else { &verdict.differences });
+            write_unknown(&mut message, &unknown);
             Outcome::new(CheckKind::Title, CheckStatus::Failed, Some(message), details(differences, Some(verdict)))
         }
         Err(e) =>
@@ -160,6 +167,19 @@ fn write_differences(message: &mut String, differences: &[TitleDifference])
     }
 }
 
+fn write_unknown(message: &mut String, unknown: &[&str])
+{
+    if !unknown.is_empty()
+    {
+        let _ = write!(message, "; слов из карточки нет в словаре: {}", quoted(unknown));
+    }
+}
+
+fn quoted(words: &[&str]) -> String
+{
+    words.iter().map(|w| format!("«{}»", w)).collect::<Vec<_>>().join(", ")
+}
+
 /// разрешение фрагмента с наименованием для модели: строка заголовка ~50 пикселей, токенов изображения
 /// примерно как у всей страницы портала (640x905), а буквы в 2.5 раза крупнее
 const VERDICT_DPI: u32 = 200;
@@ -170,7 +190,7 @@ const VERDICT_MARGIN: [f32; 2] = [0.03, 0.025];
 /// (`region`: рамка в долях страницы и поворот скана) - модели показывается фрагмент с ним из PDF,
 /// иначе вся первая страница портала
 async fn model_verdict<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &PdfDocument, region: Option<([f32; 4], ocr_core::Rotation)>,
-    title: &str, differences: &[TitleDifference]) -> anyhow::Result<TitleModelVerdict>
+    title: &str, differences: &[TitleDifference], unknown: &[&str]) -> anyhow::Result<TitleModelVerdict>
 {
     if let Some((rect, rotation)) = region
     {
@@ -178,15 +198,36 @@ async fn model_verdict<T: PageModel>(model: &T, card: &PublicationDocumentCard, 
         {
             Ok(png) =>
             {
-                let answer = model.ask_image(card, png, &verdict_prompt(VerdictImage::TitleFragment, title, differences)).await?;
+                let answer = model.ask_image(card, png, &verdict_prompt(VerdictImage::TitleFragment, title, differences, unknown), Some(&VERDICT_SCHEMA)).await?;
                 return parse_verdict(&answer, title);
             }
             Err(e) => warn!("Документ {}: фрагмент с наименованием не получен, модели - вся страница: {:#}", card.eo_number, e),
         }
     }
-    let answer = model.ask_page(card, 1, &verdict_prompt(VerdictImage::Page, title, differences)).await?;
+    let answer = model.ask_page(card, 1, &verdict_prompt(VerdictImage::Page, title, differences, unknown), Some(&VERDICT_SCHEMA)).await?;
     parse_verdict(&answer, title)
 }
+
+/// Схема ответа модели ([`parse_verdict`]): llama-server не дает выйти за нее - нет ответов текстом,
+/// в блоке кода или с обрезанным JSON. Промпт формат по-прежнему описывает: схема не объясняет смысл полей
+static VERDICT_SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| serde_json::json!({
+    "type": "object",
+    "properties": {
+        "match": { "type": "boolean" },
+        "differences": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "properties": { "card": { "type": "string" }, "page": { "type": "string" } },
+                "required": ["card", "page"],
+                "additionalProperties": false
+            }
+        }
+    },
+    "required": ["match"],
+    "additionalProperties": false
+}));
 
 /// Фрагмент первой страницы с наименованием в PNG: отрисовка PDF в `VERDICT_DPI`, поля, поворот как при распознавании
 async fn title_image(pdf: &PdfDocument, rect: [f32; 4], rotation: ocr_core::Rotation) -> anyhow::Result<Vec<u8>>
@@ -209,7 +250,8 @@ enum VerdictImage
     TitleFragment,
 }
 
-fn verdict_prompt(image: VerdictImage, title: &str, differences: &[TitleDifference]) -> String
+/// `unknown` - слова карточки из отличий, которых нет в словаре ([`spelling`])
+fn verdict_prompt(image: VerdictImage, title: &str, differences: &[TitleDifference], unknown: &[&str]) -> String
 {
     let what = match image
     {
@@ -222,6 +264,12 @@ fn verdict_prompt(image: VerdictImage, title: &str, differences: &[TitleDifferen
     for d in differences
     {
         let _ = writeln!(prompt, "- в карточке «{}», в распознанном тексте «{}»", d.card, d.page);
+    }
+    if !unknown.is_empty()
+    {
+        // нейтрально: не из словаря бывает и редкое слово или имя собственное
+        let _ = writeln!(prompt, "\nСлов {} из карточки нет в словаре русского языка. Это может быть опечатка в карточке, \
+            а может быть редкое слово или имя собственное - сверь их написание с изображением особенно внимательно.", quoted(unknown));
     }
     // модель путала распознанный текст с карточкой (0300202611240013: «в карточке Бурятии» - так было
     // в распознанном тексте), поэтому роли полей и источник сравнения описаны явно
@@ -783,7 +831,7 @@ mod tests
         {
             Ok(self.0.to_owned())
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             self.1.map(str::to_owned).ok_or_else(|| anyhow::anyhow!("модель недоступна"))
         }
@@ -797,7 +845,7 @@ mod tests
         {
             panic!("страница не должна распознаваться")
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             panic!("модель не должна вызываться")
         }
@@ -834,7 +882,7 @@ mod tests
         {
             Ok(if fresh { DECREE_PAGE } else { "| | | |\n| | | |\n| | | |" }.to_owned())
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             panic!("модель не должна вызываться")
         }
@@ -1016,10 +1064,29 @@ mod tests
     #[test]
     fn prompt_contains_title_and_differences()
     {
-        let prompt = verdict_prompt(VerdictImage::Page, "О внесении изменений", &[TitleDifference { card: "измене[н]ий".to_owned(), page: "измене[и]ий".to_owned(), card_span: None, page_rects: Vec::new() }]);
+        let difference = [TitleDifference { card: "измене[н]ий".to_owned(), page: "измене[и]ий".to_owned(), card_span: None, page_rects: Vec::new() }];
+        let prompt = verdict_prompt(VerdictImage::Page, "О внесении изменений", &difference, &[]);
         assert!(prompt.contains("«О внесении изменений»"));
         assert!(prompt.contains("в карточке «измене[н]ий», в распознанном тексте «измене[и]ий»"));
         assert!(prompt.contains(r#"{"match": true}"#));
+        assert!(!prompt.contains("словаре"));
+        let prompt = verdict_prompt(VerdictImage::Page, "О внесении изменеий", &difference, &["изменеий"]);
+        assert!(prompt.contains("Слов «изменеий» из карточки нет в словаре русского языка"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn card_words_not_in_dictionary_are_named()
+    {
+        let cfg = TitleConfiguration { warning_similarity: [0.75, 0.99], ..TitleConfiguration::default() };
+        // опечатка в карточке, на странице верно
+        let card_typo = DECREE.replace("изменений", "изменеий");
+        let page = "О внесении изменений в некоторые акты Правительства Российской Федерации";
+        let outcome = run(&Page(page, None), &card(&card_typo), &pdf(), &cfg, false).await;
+        assert_eq!(outcome.status, CheckStatus::Warning);
+        assert!(outcome.message.as_deref().unwrap().contains("; слов из карточки нет в словаре: «изменеий»"), "{:?}", outcome.message);
+        // ошибка распознавания: в карточке слово верное - подсказки нет
+        let outcome = run(&Page("О внесении изменеиий в некоторые акты Правительства Российской Федерации", None), &card(DECREE), &pdf(), &cfg, false).await;
+        assert!(!outcome.message.as_deref().unwrap().contains("словаре"), "{:?}", outcome.message);
     }
 
     #[tokio::test]
@@ -1065,7 +1132,7 @@ mod tests
             let image = pdf.render_gray(page, 300)?;
             Ok(ocr_core::recognize_upright(&mut ocr_core::Tesseract::new()?, &image)?.0.text)
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             anyhow::bail!("без модели")
         }
@@ -1113,11 +1180,11 @@ mod tests
             {
                 TesseractPages.page_layout(pdf, page).await
             }
-            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
             {
                 anyhow::bail!("вся страница не нужна")
             }
-            async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str) -> anyhow::Result<String>
+            async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
             {
                 assert!(prompt.starts_with("На изображении фрагмент первой страницы"), "{prompt}");
                 *self.0.lock().unwrap() = Some(png);
@@ -1176,11 +1243,11 @@ mod tests
                 layout.text = self.inject(std::mem::take(&mut layout.text));
                 Ok(layout)
             }
-            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
             {
                 Ok(r#"{"match": true}"#.to_owned())
             }
-            async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str) -> anyhow::Result<String>
+            async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
             {
                 *self.fragment.lock().unwrap() = Some((prompt.to_owned(), png));
                 Ok(r#"{"match": true}"#.to_owned())
@@ -1198,6 +1265,8 @@ mod tests
 
         let dir = std::path::PathBuf::from(std::env::var("CHECK_DUMP").unwrap());
         std::fs::create_dir_all(&dir).unwrap();
+        // схема ответа, как ее получает llama-server (`ai.structured_output`)
+        std::fs::write(dir.join("schema.json"), VERDICT_SCHEMA.to_string()).unwrap();
         let service = publication_core::PortalService::create_reqwest_service(publication_core::test_configuration());
         let cfg = TitleConfiguration { warning_similarity: [0.5, 0.9999], ..TitleConfiguration::default() };
         for eo in std::env::var("CHECK_EO").unwrap().split_whitespace()
@@ -1231,11 +1300,12 @@ mod tests
                     println!("{eo} {case}: фрагмента нет ({:?}, отличий {})", outcome.status, differences.len());
                     continue;
                 };
-                let title = super::title(&card.complex_name).unwrap();
                 let name = format!("{eo}.{case}");
                 std::fs::write(dir.join(format!("{name}.fragment.png")), png).unwrap();
-                std::fs::write(dir.join(format!("{name}.fragment.txt")), fragment_prompt).unwrap();
-                std::fs::write(dir.join(format!("{name}.page.txt")), verdict_prompt(VerdictImage::Page, title, differences)).unwrap();
+                std::fs::write(dir.join(format!("{name}.fragment.txt")), &fragment_prompt).unwrap();
+                // тот же запрос (со словами не из словаря), но про всю страницу
+                let page_prompt = fragment_prompt.replace("фрагмент первой страницы правового акта с его наименованием", "первая страница правового акта");
+                std::fs::write(dir.join(format!("{name}.page.txt")), page_prompt).unwrap();
                 // real: ожидание неизвестно заранее (у 1300202612020012 - ошибка карточки)
                 std::fs::write(dir.join(format!("{name}.expected")), expected.map_or("?".to_owned(), |e| e.to_string())).unwrap();
                 println!("{eo} {case}: {:?} {:?}", outcome.status, differences.iter().map(|d| (&d.card, &d.page)).collect::<Vec<_>>());
@@ -1294,7 +1364,7 @@ mod tests
             {
                 self.0.get(&card.eo_number).cloned().ok_or_else(|| anyhow::anyhow!("первая страница не распознана"))
             }
-            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+            async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
             {
                 anyhow::bail!("без модели: остается warning")
             }

@@ -161,6 +161,22 @@ pub struct CheckReportDeleted
     pub id: i64,
 }
 
+/// Отметка «сверено» (документ проверен, ошибкой не является) ставится или снимается, итог - [`DocumentVerified`]
+#[derive(Deserialize, DartSignal)]
+pub struct VerifyDocumentRequest
+{
+    pub eo_number: String,
+    pub verified: bool,
+}
+
+/// Отметка «сверено» поставлена (`verified_at`) или снята (из SSE, всем клиентам)
+#[derive(Serialize, RustSignal)]
+pub struct DocumentVerified
+{
+    pub eo_number: String,
+    pub verified_at: Option<String>,
+}
+
 /// Повторная проверка документа из отчета (заново с портала и без кэша распознавания)
 #[derive(Deserialize, DartSignal)]
 pub struct RecheckDocumentRequest
@@ -213,6 +229,8 @@ pub struct CheckReport
     /// страниц во всех документах, 0 - отчет старой версии (не считалось)
     pub pages: u32,
     pub pages_processed: u32,
+    /// из `problems` - сверено оператором
+    pub verified: u32,
 }
 impl From<shared::CheckReportInfo> for CheckReport
 {
@@ -234,6 +252,7 @@ impl From<shared::CheckReportInfo> for CheckReport
             // u64 в Dart - отдельный тип Uint64, столько страниц не бывает
             pages: u32::try_from(value.pages).unwrap_or(u32::MAX),
             pages_processed: u32::try_from(value.pages_processed).unwrap_or(u32::MAX),
+            verified: value.verified,
         }
     }
 }
@@ -260,6 +279,8 @@ pub struct CheckResult
     pub model_differences: Vec<TitleDifference>,
     /// второе мнение модели спрашивалось, но не получено: причина
     pub model_error: Option<String>,
+    /// когда документ отмечен «сверено» (проверен оператором, ошибкой не является)
+    pub verified_at: Option<String>,
 }
 /// так сервер дописывает в сообщение причину, по которой нет мнения модели
 const MODEL_ERROR: &str = "Мнение модели не получено: ";
@@ -311,6 +332,7 @@ impl From<shared::CheckResult> for CheckResult
             model_matches,
             model_differences,
             model_error,
+            verified_at: value.verified_at.map(|d| d.format(DateFormat::Serialize)),
         }
     }
 }
@@ -443,6 +465,7 @@ from_shared!(ReportStatus { Queued, Running, Done, Failed, Cancelled });
 from_shared!(ReportTrigger { Schedule, Manual });
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests
 {
     use super::*;

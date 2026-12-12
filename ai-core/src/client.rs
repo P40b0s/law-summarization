@@ -36,6 +36,15 @@ pub struct ChatCompletionRequest {
     /// штраф за повтор токенов (параметр llama.cpp), если не задан - берется из настроек сервера
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_penalty: Option<f32>,
+    /// формат ответа: `{"type": "json_schema", ...}` ([`json_schema_format`]), llama-server строит по схеме грамматику
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
+}
+
+/// `response_format` с JSON-схемой ответа (формат OpenAI, его понимает llama-server)
+pub fn json_schema_format(name: &str, schema: &serde_json::Value) -> serde_json::Value
+{
+    serde_json::json!({ "type": "json_schema", "json_schema": { "name": name, "strict": true, "schema": schema } })
 }
 
 /// Ответ от API
@@ -131,11 +140,13 @@ impl AiService {
     /// * `image_base64` - изображение в формате data:image/png;base64,...
     /// * `prompt` - текст с инструкциями для распознавания
     /// * `temperature` - параметр температуры (по умолчанию 0.0)
+    /// * `schema` - JSON-схема ответа, учитывается при `ai.structured_output`
     pub async fn recognize_image(
         &self,
         image_base64: &str,
         prompt: &str,
         temperature: Option<f32>,
+        schema: Option<&serde_json::Value>,
     ) -> Result<Completion> {
         let text_content = serde_json::json!({
             "type": "text",
@@ -161,6 +172,7 @@ impl AiService {
             max_tokens: Some(PAGE_MAX_TOKENS),
             // в юридическом тексте постоянно повторяются "статья", "пункт", номера - штраф заставляет модель их искажать
             repeat_penalty: Some(1.0),
+            response_format: schema.filter(|_| self.inner.configuration.structured_output).map(|s| json_schema_format("answer", s)),
         };
         self.send(&request).await
     }
@@ -186,6 +198,7 @@ impl AiService {
             temperature: temperature.or(Some(0.0)),
             max_tokens: Some(SUMMARY_MAX_TOKENS),
             repeat_penalty: self.inner.configuration.summary_repeat_penalty,
+            response_format: None,
         };
         let completion = self.send(&request).await?;
         if completion.truncated
@@ -243,6 +256,29 @@ impl AiService {
             truncated: choice.finish_reason == "length",
             usage: response_data.usage,
         })
+    }
+
+    /// Число токенов текста по токенизатору модели (`/tokenize` llama-server). Слот модели не занимает
+    /// и очереди не ждет: токенизация идет в HTTP-потоке сервера
+    pub async fn count_tokens(&self, text: &str) -> Result<usize>
+    {
+        #[derive(Serialize)]
+        struct Request<'a> { content: &'a str, add_special: bool }
+        #[derive(Deserialize)]
+        struct Response { tokens: Vec<serde::de::IgnoredAny> }
+        let url = format!("{}/tokenize", self.inner.configuration.url);
+        let response: Response = self.inner.client
+            .post(&url)
+            .timeout(Duration::from_secs(10))
+            .json(&Request { content: text, add_special: false })
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .context("Не удалось токенизировать текст в llama")?
+            .json()
+            .await
+            .context("Некорректный ответ /tokenize от llama")?;
+        Ok(response.tokens.len())
     }
 
     /// Размер контекста одного слота llama (с учетом `-np`)
@@ -304,10 +340,26 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: None,
             repeat_penalty: None,
+            response_format: Some(json_schema_format("answer", &serde_json::json!({"type": "object"}))),
         };
 
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("qwen3.5"));
         assert!(json.contains("user"));
+        assert!(json.contains(r#""response_format":{"json_schema":{"name":"answer","schema":{"type":"object"},"strict":true},"type":"json_schema"}"#), "{json}");
+    }
+
+    #[tokio::test]
+    #[ignore = "ходит в llama-server, запуск: AI_URL=http://10.0.0.2:8080 cargo test -p ai-core count_tokens -- --ignored"]
+    async fn count_tokens()
+    {
+        let mut configuration = AiConfiguration::new("qwen3.6");
+        configuration.url = std::env::var("AI_URL").unwrap_or(configuration.url);
+        let service = AiService::new(configuration);
+        let text = "Постановление Правительства Российской Федерации о внесении изменений в некоторые акты";
+        let tokens = service.count_tokens(text).await.unwrap();
+        println!("{} символов, {} токенов, {:.2} символа на токен", text.chars().count(), tokens, text.chars().count() as f64 / tokens as f64);
+        assert!(tokens > 0 && tokens < text.chars().count());
+        assert_eq!(service.count_tokens("").await.unwrap(), 0);
     }
 }

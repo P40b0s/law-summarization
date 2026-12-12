@@ -12,7 +12,7 @@ use shared::{routes, CalendarRequest, DocumentPublicationDateRequest, DocumentPu
 use tokio::{sync::watch, time::{Instant, sleep}};
 use tracing::error;
 
-use crate::{configuration::Configuration, signals::{CheckReportDeleted, CheckReportUpdated, CheckReportsResponse, DocumentRechecked, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
+use crate::{configuration::Configuration, signals::{CheckReportDeleted, CheckReportUpdated, CheckReportsResponse, DocumentRechecked, DocumentVerified, ServiceDocumentsProgress, ServiceHealth, ServicePagesProgress}};
 
 /// Сервер шлет Health раз в 10 сек, но перед отправкой опрашивает llama (таймаут до 5 сек),
 /// поэтому интервал между пингами плавает 5..15 сек. Считаем сервер недоступным только после
@@ -193,6 +193,12 @@ impl ApiClient
         self.post_accepted(routes::CHECKS_RECHECK, req).await
     }
 
+    /// Отметка «сверено», ответ без тела; клиенты узнают событием SSE
+    pub async fn verify_document(&self, req: &shared::VerifyDocumentRequest) -> Result<()>
+    {
+        self.post_accepted(routes::CHECKS_VERIFY, req).await
+    }
+
     /// `checks` - подписанты проверок, иначе суммаризации
     pub async fn signatories(&self, checks: bool) -> Result<shared::SignatoriesSettings>
     {
@@ -232,6 +238,20 @@ impl ApiClient
     pub async fn save_checker_settings(&self, req: &shared::CheckerSettings) -> Result<shared::CheckerSettings>
     {
         self.post_json(routes::CHECKS_SETTINGS_SAVE, req).await
+    }
+
+    /// Промпты суммаризации и значения по умолчанию
+    pub async fn prompts(&self) -> Result<shared::PromptsResponse>
+    {
+        let url = [&self.url, routes::SETTINGS_PROMPTS].concat();
+        let response = self.client.get(url).send().await?;
+        Self::check_response(response).await
+    }
+
+    /// Сохранение промптов, в ответе - примененные
+    pub async fn save_prompts(&self, req: &shared::PromptsSettings) -> Result<shared::PromptsResponse>
+    {
+        self.post_json(routes::SETTINGS_PROMPTS_SAVE, req).await
     }
 
     /// Продолжение прерванного отчета, ход приходит событиями SSE
@@ -430,6 +450,10 @@ impl ApiClient
             {
                 DocumentRechecked::from(recheck).send_signal_to_dart();
             },
+            SseMessage::DocumentVerified { eo_number, verified_at } =>
+            {
+                DocumentVerified { eo_number, verified_at: verified_at.map(|d| d.format(utilites::DateFormat::Serialize)) }.send_signal_to_dart();
+            }
             SseMessage::CheckReportDeleted { id } =>
             {
                 CheckReportDeleted { id }.send_signal_to_dart();

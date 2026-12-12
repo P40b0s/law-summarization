@@ -22,6 +22,11 @@ pub struct AiConfiguration
     /// штраф за повторы при составлении краткого содержания, если не задан - используется настройка llama-server
     #[serde(default)]
     pub summary_repeat_penalty: Option<f32>,
+    /// ответы в JSON (мнение по наименованию) по схеме: llama-server ограничивает вывод грамматикой из
+    /// `response_format`, ответ всегда разбирается. `false` - формат только описан в промпте (если сервер
+    /// или модель со схемой работают плохо)
+    #[serde(default = "structured_output")]
+    pub structured_output: bool,
 }
 
 impl AiConfiguration
@@ -37,6 +42,7 @@ impl AiConfiguration
             parallel: parallel(),
             fragment_tokens: fragment_tokens(),
             summary_repeat_penalty: None,
+            structured_output: structured_output(),
         }
     }
 
@@ -64,6 +70,10 @@ fn request_timeout_sec() -> u64
 fn parallel() -> usize
 {
     1
+}
+fn structured_output() -> bool
+{
+    true
 }
 fn fragment_tokens() -> usize
 {

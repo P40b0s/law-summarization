@@ -64,13 +64,14 @@ impl DocumentSource for PortalService
 /// (подстраховка страницы - модель с `Priority::Low`, чтобы проверки не мешали суммаризации)
 pub trait PageModel: Send + Sync + 'static
 {
-    /// ответ модели на вопрос `prompt` по изображению страницы (без кэша)
-    fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// ответ модели на вопрос `prompt` по изображению страницы (без кэша); `schema` - JSON-схема ответа,
+    /// по ней модель ограничивается при генерации (если включено в `ai.structured_output`)
+    fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str, schema: Option<&serde_json::Value>) -> impl Future<Output = anyhow::Result<String>> + Send;
     /// ответ модели на вопрос `prompt` по изображению `png` (фрагмент страницы). По умолчанию - по всей
     /// первой странице ([`Self::ask_page`])
-    fn ask_image(&self, card: &PublicationDocumentCard, _png: Vec<u8>, prompt: &str) -> impl Future<Output = anyhow::Result<String>> + Send
+    fn ask_image(&self, card: &PublicationDocumentCard, _png: Vec<u8>, prompt: &str, schema: Option<&serde_json::Value>) -> impl Future<Output = anyhow::Result<String>> + Send
     {
-        self.ask_page(card, 1, prompt)
+        self.ask_page(card, 1, prompt, schema)
     }
     /// текст страницы из уже скачанного PDF документа. `fresh` - распознать заново, без кэша (повторная
     /// проверка: документ могли заменить)
@@ -101,6 +102,8 @@ pub enum CheckerEvent
     Rechecked(DocumentRecheckInfo),
     /// отчет удален
     Deleted(i64),
+    /// документ отмечен «сверено» (`verified_at`) или отметка снята
+    Verified { eo_number: String, verified_at: Option<utilites::Date> },
 }
 
 /// Результат запроса повторной проверки
@@ -317,6 +320,24 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         // до события: получив итог, клиент может сразу запустить проверку снова
         self.rechecking.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         let _ = self.events.send(CheckerEvent::Rechecked(recheck));
+    }
+
+    /// Отметка оператора «сверено» (документ проверен, ошибкой не является) ставится или снимается.
+    /// `false` - документа нет ни в одном отчете. Событие [`CheckerEvent::Verified`] и обновления отчетов с документом
+    pub async fn verify(&self, eo_number: String, verified: bool) -> anyhow::Result<bool>
+    {
+        let Some((verified_at, reports)) = self.store.set_verified(&eo_number, verified).await?
+        else
+        {
+            return Ok(false);
+        };
+        info!("Документ {}: {}", eo_number, if verified { "сверен оператором" } else { "отметка «сверено» снята" });
+        let _ = self.events.send(CheckerEvent::Verified { eo_number, verified_at });
+        for report in reports
+        {
+            self.publish(report);
+        }
+        Ok(true)
     }
 
     /// Отмена проверки: в очереди - сразу, выполняемая останавливается на текущем документе,
@@ -768,7 +789,7 @@ mod tests
         {
             std::future::pending().await
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             std::future::pending().await
         }
@@ -869,7 +890,7 @@ mod tests
         {
             anyhow::bail!("наименование не проверяется")
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             anyhow::bail!("наименование не проверяется")
         }
@@ -1030,7 +1051,7 @@ mod tests
             assert!(fresh, "повторная проверка распознает страницы заново");
             Ok(String::new())
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             anyhow::bail!("не нужна: наименования нет")
         }
@@ -1096,7 +1117,7 @@ mod tests
         {
             panic!("без PDF наименование не проверяется")
         }
-        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str) -> anyhow::Result<String>
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
         {
             panic!("без PDF наименование не проверяется")
         }

@@ -18,6 +18,8 @@ chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 ocr-core = { path = "../ocr-core" }
 arc-swap = "1.9.1"
+# проверка орфографии слов наименования (словари Hunspell, чистый Rust), словарь ru_RU - в dictionaries/
+spellbook = "0.4"
 
 [dev-dependencies]
 zune-png = "0.5.2"

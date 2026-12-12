@@ -2,7 +2,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
 use checker_core::{Cancel, Delete, Resume, CheckerEvent, Recheck};
-use shared::{routes, CalendarRequest, CancelCheckRequest, CheckerSettings, DocumentTypesRequest, NamedItem, SignatoriesSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
+use shared::{routes, PromptsResponse, PromptsSettings, CalendarRequest, CancelCheckRequest, CheckerSettings, DocumentTypesRequest, NamedItem, SignatoriesSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, VerifyDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, settings::SignatoriesTarget, state::AppState};
@@ -21,6 +21,7 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_CANCEL, post(cancel_check))
         .route(routes::CHECKS_RECHECK, post(recheck_document))
         .route(routes::CHECKS_DELETE, post(delete_check_report))
+        .route(routes::CHECKS_VERIFY, post(verify_document))
         .route(routes::CHECKS_RESUME, post(resume_check))
         .route(routes::SETTINGS_SIGNATORIES, get(get_signatories))
         .route(routes::SETTINGS_SIGNATORIES_SAVE, post(save_signatories))
@@ -28,6 +29,8 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::CHECKS_SIGNATORIES_SAVE, post(save_checks_signatories))
         .route(routes::DIRECTORY_SIGNATORIES, get(get_directory_signatories))
         .route(routes::DIRECTORY_DOCUMENT_TYPES, post(get_directory_document_types))
+        .route(routes::SETTINGS_PROMPTS, get(get_prompts))
+        .route(routes::SETTINGS_PROMPTS_SAVE, post(save_prompts))
         .route(routes::CHECKS_SETTINGS, get(get_checker_settings))
         .route(routes::CHECKS_SETTINGS_SAVE, post(save_checker_settings))
         .with_state(app_state)
@@ -190,6 +193,19 @@ pub async fn get_directory_document_types(
     Ok(Json(app_state.settings_service.directory_document_types(&req.signatory_id).await?))
 }
 
+pub async fn get_prompts(State(app_state): State<Arc<AppState>>) -> Json<PromptsResponse>
+{
+    Json(app_state.settings_service.prompts())
+}
+
+pub async fn save_prompts(
+    State(app_state): State<Arc<AppState>>,
+    Json(prompts): Json<PromptsSettings>)
+-> Result<Json<PromptsResponse>, AppError>
+{
+    Ok(Json(app_state.settings_service.save_prompts(prompts).await?))
+}
+
 pub async fn get_checker_settings(State(app_state): State<Arc<AppState>>) -> Json<CheckerSettings>
 {
     Json(app_state.settings_service.checker())
@@ -215,6 +231,22 @@ pub async fn delete_check_report(
         Delete::Deleted => Ok(StatusCode::NO_CONTENT.into_response()),
         Delete::NotFound => Err(AppError::NotFound(format!("отчет проверки {}", req.id))),
         Delete::Active(status) => Err(AppError::BadRequest(format!("отчет проверки {} еще не завершен ({}), сначала отмените его", req.id, status.as_str()))),
+    }
+}
+
+/// Отметка «сверено» документа (общая для всех отчетов), клиенты узнают событием `DocumentVerified`
+pub async fn verify_document(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<VerifyDocumentRequest>)
+-> Result<Response<Body>, AppError>
+{
+    if app_state.checker_service.verify(req.eo_number, req.verified).await?
+    {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+    else
+    {
+        Err(AppError::NotFound("документ в отчетах проверок".to_owned()))
     }
 }
 
@@ -247,6 +279,7 @@ async fn sse_handler(
             CheckerEvent::Report(report) => SseMessage::CheckReportUpdate { report },
             CheckerEvent::Rechecked(recheck) => SseMessage::DocumentRechecked { recheck },
             CheckerEvent::Deleted(id) => SseMessage::CheckReportDeleted { id },
+            CheckerEvent::Verified { eo_number, verified_at } => SseMessage::DocumentVerified { eo_number, verified_at },
         }));
     // последнее значение сразу, затем каждое обновление
     let gpu = tokio_stream::wrappers::WatchStream::new(app_state.gpu.clone()).filter_map(|message| message);

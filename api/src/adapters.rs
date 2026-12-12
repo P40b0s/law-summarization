@@ -17,13 +17,13 @@ impl PageModel for RecognizedPages
     {
         self.0.page_text(card, pdf, page, Priority::Low, fresh).await
     }
-    async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str) -> anyhow::Result<String>
+    async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str, schema: Option<&serde_json::Value>) -> anyhow::Result<String>
     {
-        self.0.ask_page(card, page, prompt, Priority::Low).await
+        self.0.ask_page(card, page, prompt, schema, Priority::Low).await
     }
-    async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str) -> anyhow::Result<String>
+    async fn ask_image(&self, _: &PublicationDocumentCard, png: Vec<u8>, prompt: &str, schema: Option<&serde_json::Value>) -> anyhow::Result<String>
     {
-        self.0.ask_image(&png, prompt, Priority::Low).await
+        self.0.ask_image(&png, prompt, schema, Priority::Low).await
     }
     async fn page_layout(&self, pdf: &PdfDocument, page: u32) -> anyhow::Result<PageLayout>
     {

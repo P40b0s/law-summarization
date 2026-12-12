@@ -1,32 +1,57 @@
-import 'dart:convert';
-
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
 
-///Карточка документа на портале
-String documentUrl(String eoNumber) => 'http://publication.pravo.gov.ru/document/$eoNumber';
-
-///Проблемные результаты документов (с учетом фильтра списка) для буфера обмена: JSON-массив
-///`[{"url", "document", "check", "status", "place", "message"}]`, `place` - где ошибка: отличия наименования
-///или номера страниц
+///Проблемные документы (с учетом фильтра списка, без сверенных) для буфера обмена - текст для человека.
+///По каждому документу: составное наименование одной строкой, номер опубликования и ошибки (по строке на проверку),
+///документы разделены пустой строкой:
+///```
+///Постановление Правительства Российской Федерации от 30.11.2026 № 1648 "Об утверждении Правил"
+///Номер опубликования: 0001202612010024
+///Ошибка: Пустые страницы: 3, 5
+///```
 String exportProblems(Iterable<DocumentChecks> documents)
 {
-  final items = [
-    for (final doc in documents)
-      for (final result in doc.results)
-        if (isProblem(result.status))
-          {
-            'url': documentUrl(doc.eoNumber),
-            'document': doc.complexName.split('\n').first.trim(),
-            'check': checkLabel(result.check),
-            'status': checkStatusLabel(result.status),
-            'place': ?_place(result),
-            'message': ?result.message,
-          },
-  ];
-  return const JsonEncoder.withIndent('  ').convert(items);
+  final out = StringBuffer();
+  for (final doc in documents)
+  {
+    if (doc.verifiedAt != null) continue;
+    final problems = doc.results.where((r) => isProblem(r.status)).toList();
+    if (problems.isEmpty) continue;
+    if (out.isNotEmpty) out.write('\n');
+    out
+      ..writeln(_oneLine(doc.complexName))
+      ..writeln('Номер опубликования: ${doc.eoNumber}');
+    for (final result in problems)
+    {
+      out.writeln('Ошибка: ${_error(result)}');
+    }
+  }
+  return out.toString().trimRight();
 }
+
+///Текст ошибки для человека. Наименование - где именно отличие, без процента совпадения: отличия модели (она читала
+///изображение) если она ответила «не совпадает», иначе отличия сравнения с распознанным текстом (отличие в скобках),
+///отличий нет - на странице другое наименование. Остальное - сообщение проверки с ее названием, если оно не начинается
+///с него («Пустые страницы: 3, 5» - как есть, «Не удалось проверить страницы …» - «Пустые страницы: Не удалось …»)
+String _error(CheckResult result)
+{
+  final label = checkLabel(result.check);
+  if (result.check == CheckKind.title && result.status != CheckStatus.error)
+  {
+    final differences = result.modelMatches == false && result.modelDifferences.isNotEmpty ? result.modelDifferences : result.differences;
+    if (differences.isEmpty)
+    {
+      return 'Наименование на первой странице не совпадает с карточкой';
+    }
+    return '$label: ${differences.map((d) => 'в карточке «${d.card}», на странице «${d.page}»').join('; ')}';
+  }
+  final text = result.message ?? _place(result) ?? checkStatusLabel(result.status);
+  return text.toLowerCase().startsWith(label.toLowerCase()) ? text : '$label: $text';
+}
+
+///переносы и повторные пробелы `complexName` (реквизиты и наименование на разных строках) - в один пробел
+String _oneLine(String text) => text.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).join(' ');
 
 String? _place(CheckResult result)
 {
@@ -40,4 +65,4 @@ String? _place(CheckResult result)
 
 ///сколько проблемных результатов уйдет в буфер
 int problemsCount(Iterable<DocumentChecks> documents) =>
-  documents.fold(0, (n, doc) => n + doc.results.where((r) => isProblem(r.status)).length);
+  documents.fold(0, (n, doc) => doc.verifiedAt != null ? n : n + doc.results.where((r) => isProblem(r.status)).length);

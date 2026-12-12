@@ -33,6 +33,8 @@ pub mod routes
     /// POST [`DeleteCheckReportRequest`](super::DeleteCheckReportRequest) -> 204, 404 - нет отчета,
     /// 400 - отчет в очереди или выполняется
     pub const CHECKS_DELETE: &str = v1!("/checks/delete");
+    /// POST [`VerifyDocumentRequest`](super::VerifyDocumentRequest) -> 204, 404 - документа нет ни в одном отчете
+    pub const CHECKS_VERIFY: &str = v1!("/checks/verify");
     /// POST [`ResumeCheckRequest`](super::ResumeCheckRequest) -> 202, 404 - нет отчета,
     /// 400 - отчет не прерван и не отменен
     pub const CHECKS_RESUME: &str = v1!("/checks/resume");
@@ -55,10 +57,18 @@ pub mod routes
     pub const DIRECTORY_SIGNATORIES: &str = v1!("/directory/signatories");
     /// POST [`DocumentTypesRequest`](super::DocumentTypesRequest) -> `Vec<`[`NamedItem`](super::NamedItem)`>` - виды документов подписанта
     pub const DIRECTORY_DOCUMENT_TYPES: &str = v1!("/directory/document_types");
+    /// GET -> [`PromptsResponse`](super::PromptsResponse), промпты суммаризации и значения по умолчанию
+    pub const SETTINGS_PROMPTS: &str = v1!("/settings/prompts");
+    /// POST [`PromptsSettings`](super::PromptsSettings) -> [`PromptsResponse`](super::PromptsResponse): применяются
+    /// со следующего запроса к модели без перезапуска и сохраняются в config.toml (совпадающие со значением
+    /// по умолчанию - удаляются из файла). 400 - пустой обязательный промпт, неизвестная подстановка
+    pub const SETTINGS_PROMPTS_SAVE: &str = v1!("/settings/prompts/save");
 }
 
 mod checks;
 pub use checks::*;
+mod prompts;
+pub use prompts::*;
 
 #[derive(Deserialize, Serialize)]
 pub struct PageRequest
@@ -201,6 +211,12 @@ pub enum SseMessage
     DocumentRechecked
     {
         recheck: DocumentRecheckInfo
+    },
+    /// Документ отмечен «сверено» (`verified_at`) или отметка снята (`None`)
+    DocumentVerified
+    {
+        eo_number: String,
+        verified_at: Option<Date>,
     },
     /// Отчет проверки удален вместе с результатами
     CheckReportDeleted

@@ -1,10 +1,17 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
+import 'package:api_client/src/providers/document_sort.dart';
 import 'package:flutter/material.dart';
 
 class DocumentsListProvider extends ChangeNotifier
 {
+  ///в порядке сервера, [documents] - в порядке [sort]
   List<Document> _documents = [];
-  List<Document> get documents => _documents;
+  List<Document> _sorted = [];
+  List<Document> get documents => _sorted;
+  DocumentsSort _sort = DocumentsSort.none;
+  DocumentsSort get sort => _sort;
+  bool _descending = false;
+  bool get descending => _descending;
   DateTime? _selectedDate;
   DateTime? get selectedDate => _selectedDate;
   bool _isLoading = false;
@@ -24,6 +31,17 @@ class DocumentsListProvider extends ChangeNotifier
   bool isSaving(String docId) => _saving.contains(docId);
   DocumentsListProvider();
 
+  void setSort(DocumentsSort sort, bool descending)
+  {
+    if (sort == _sort && descending == _descending) return;
+    _sort = sort;
+    _descending = descending;
+    _resort();
+    notifyListeners();
+  }
+
+  void _resort() => _sorted = sortDocuments(_documents, _sort, _descending);
+
   void setSaving(String docId, bool saving)
   {
     final changed = saving ? _saving.add(docId) : _saving.remove(docId);
@@ -42,6 +60,7 @@ class DocumentsListProvider extends ChangeNotifier
       _isSelected = null;
     }
     _documents = documents;
+    _resort();
     _isLoading = false;
     // for (var doc in documents) 
     // {
@@ -68,6 +87,7 @@ class DocumentsListProvider extends ChangeNotifier
       //_colorMap.remove(doc.docId); // сбрасываем цвет, чтобы пересчитать
       //_setColor(doc);
     }
+    _resort();
     _updateCounts();
     notifyListeners();
   }

@@ -75,10 +75,8 @@ class MyApp extends StatelessWidget
                     const GpuStatus(),
                     IconButton(
                       icon: Icon(currentMode.isDark ? Icons.wb_sunny : Icons.nightlight_round),
-                      onPressed: () 
-                      {
-                        themeNotifier.value = currentMode.isDark ? ThemeMode.light : ThemeMode.dark;
-                      },
+                      tooltip: currentMode.isDark ? 'Светлая тема' : 'Темная тема',
+                      onPressed: () => context.appServices.uiSettingsService.toggleTheme(),
                     ),
                     //Это второй способ использовать провайдера из error_service
                     //точно так же можно добавить других провайдеров и использовать их в виджетах

@@ -1,4 +1,5 @@
 import 'package:api_client/src/bindings/bindings.dart';
+import 'package:api_client/src/controls/prompts_dialog.dart';
 import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
@@ -158,10 +159,21 @@ class _DocumentsListState extends State<DocumentsList>
               leading: Icon(Icons.document_scanner_rounded),
               title: Text('Список документов за $date'),
               subtitle: Text('Процесс: $checked/$overall'),
-              trailing: IconButton(
-                tooltip: 'Подписанты для суммаризации',
-                icon: const Icon(Icons.account_balance),
-                onPressed: () => showSignatoriesDialog(context),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _sortButton(context),
+                  IconButton(
+                    tooltip: 'Подписанты для суммаризации',
+                    icon: const Icon(Icons.account_balance),
+                    onPressed: () => showSignatoriesDialog(context),
+                  ),
+                  IconButton(
+                    tooltip: 'Промпты суммаризации',
+                    icon: const Icon(Icons.edit_note),
+                    onPressed: () => showPromptsDialog(context),
+                  ),
+                ],
               ),
               )
           ),
@@ -174,5 +186,45 @@ class _DocumentsListState extends State<DocumentsList>
       return SizedBox.shrink();
     }
     
+  }
+
+  static const _sortNames = {
+    DocumentsSort.none: 'Без сортировки',
+    DocumentsSort.authority: 'По принявшему органу',
+    DocumentsSort.date: 'По дате документа',
+  };
+
+  ///Способ сортировки, повторный выбор того же способа меняет направление. Выбор сохраняется в config.toml клиента
+  Widget _sortButton(BuildContext context)
+  {
+    final provider = context.appServices.documentsService.provider;
+    final sort = provider.sort;
+    final directionIcon = provider.descending ? Icons.arrow_downward : Icons.arrow_upward;
+    final direction = provider.descending ? ', по убыванию' : ', по возрастанию';
+    return PopupMenuButton<DocumentsSort>(
+      tooltip: 'Сортировка: ${_sortNames[sort]!.toLowerCase()}${sort == DocumentsSort.none ? '' : direction}',
+      icon: Badge(
+        isLabelVisible: sort != DocumentsSort.none,
+        backgroundColor: Colors.transparent,
+        offset: const Offset(6, 6),
+        label: Icon(directionIcon, size: 14, color: Theme.of(context).colorScheme.primary),
+        child: const Icon(Icons.sort),
+      ),
+      onSelected: (value) => context.appServices.uiSettingsService.setDocumentsSort(value),
+      itemBuilder: (_) => [
+        for (final entry in _sortNames.entries)
+          PopupMenuItem(
+            value: entry.key,
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(entry.key == sort ? Icons.check : null),
+              title: Text(entry.value),
+              trailing: entry.key == sort && sort != DocumentsSort.none ? Icon(directionIcon, size: 18) : null,
+              subtitle: entry.key == sort && sort != DocumentsSort.none ? const Text('еще раз - сменить направление') : null,
+            ),
+          ),
+      ],
+    );
   }
 }

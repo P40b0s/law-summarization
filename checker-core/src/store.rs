@@ -44,12 +44,19 @@ CREATE TABLE IF NOT EXISTS check_results (
     details TEXT,
     PRIMARY KEY(report_id, eo_number, check_kind)
 );
+CREATE TABLE IF NOT EXISTS verified_documents (
+    eo_number TEXT PRIMARY KEY,
+    verified_at INTEGER NOT NULL
+);
 COMMIT;";
 
-/// колонки отчета, через macro чтобы SQL оставался статической строкой
+/// колонки отчета, через macro чтобы SQL оставался статической строкой. `verified` - проблемные документы
+/// отчета, сверенные оператором (считается при чтении: отметка общая для всех отчетов с документом)
 macro_rules! report_columns
 {
-    () => { "id, created_at, finished_at, date_from, date_to, trigger, status, documents, processed, problems, error, pages, pages_processed" };
+    () => { "id, created_at, finished_at, date_from, date_to, trigger, status, documents, processed, problems, error, pages, pages_processed, \
+        (SELECT COUNT(DISTINCT c.eo_number) FROM check_results c JOIN verified_documents v ON v.eo_number = c.eo_number \
+        WHERE c.report_id = check_reports.id AND c.status IN ('warning', 'failed', 'error')) AS verified" };
 }
 
 pub struct ReportStore
@@ -363,6 +370,10 @@ impl ReportStore
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        // отметки «сверено» документов, которых не осталось ни в одном отчете
+        sqlx::query("DELETE FROM verified_documents WHERE eo_number NOT IN (SELECT eo_number FROM check_results)")
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(deleted)
     }
@@ -393,6 +404,48 @@ impl ReportStore
         Ok(Some(Ok(())))
     }
 
+    /// Отметка оператора «сверено» (документ проверен, ошибкой не является) - ставится или снимается,
+    /// общая для всех отчетов с документом. Возвращает время отметки (`None` - снята) и отчеты с документом
+    /// (у них изменилось число сверенных); документа нет ни в одном отчете - `None`
+    pub async fn set_verified(&self, eo_number: &str, verified: bool) -> Result<Option<(Option<Date>, Vec<CheckReportInfo>)>>
+    {
+        let mut tx = self.pool.begin().await?;
+        let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM check_results WHERE eo_number = ? LIMIT 1")
+            .bind(eo_number)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if known.is_none()
+        {
+            return Ok(None);
+        }
+        let verified_at = if verified
+        {
+            // повторная отметка не сдвигает время первой
+            let at: i64 = sqlx::query_scalar("INSERT INTO verified_documents (eo_number, verified_at) VALUES (?, ?) \
+                ON CONFLICT(eo_number) DO UPDATE SET verified_at = verified_at RETURNING verified_at")
+                .bind(eo_number)
+                .bind(Local::now().timestamp())
+                .fetch_one(&mut *tx)
+                .await?;
+            Some(timestamp_to_date(at)?)
+        }
+        else
+        {
+            sqlx::query("DELETE FROM verified_documents WHERE eo_number = ?").bind(eo_number).execute(&mut *tx).await?;
+            None
+        };
+        let reports = sqlx::query(concat!("SELECT ", report_columns!(), " FROM check_reports \
+            WHERE id IN (SELECT report_id FROM check_results WHERE eo_number = ?) ORDER BY id DESC"))
+            .bind(eo_number)
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(report_from_row)
+            .collect::<Result<_>>()?;
+        tx.commit().await.context("Не удалось сохранить отметку «сверено»")?;
+        Ok(Some((verified_at, reports)))
+    }
+
     /// Все отчеты, новые сверху
     pub async fn reports(&self) -> Result<Vec<CheckReportInfo>>
     {
@@ -417,8 +470,9 @@ impl ReportStore
         let report = report_from_row(&row)?;
         // последние проверенные документы сверху (и перепроверенные: их результаты вставлены заново),
         // проверки одного документа рядом, в постоянном порядке
-        let results = sqlx::query("SELECT eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details FROM check_results \
-            WHERE report_id = ? ORDER BY MAX(rowid) OVER (PARTITION BY eo_number) DESC, check_kind")
+        let results = sqlx::query("SELECT c.eo_number, doc_id, complex_name, pages_count, check_kind, status, message, details, v.verified_at \
+            FROM check_results c LEFT JOIN verified_documents v ON v.eo_number = c.eo_number \
+            WHERE report_id = ? ORDER BY MAX(c.rowid) OVER (PARTITION BY c.eo_number) DESC, check_kind")
             .bind(id)
             .fetch_all(&self.pool)
             .await?
@@ -489,6 +543,7 @@ fn report_from_row(row: &SqliteRow) -> Result<CheckReportInfo>
         error: row.try_get("error")?,
         pages: row.try_get::<i64, _>("pages")? as u64,
         pages_processed: row.try_get::<i64, _>("pages_processed")? as u64,
+        verified: row.try_get("verified")?,
     })
 }
 
@@ -504,6 +559,7 @@ fn result_from_row(row: &SqliteRow) -> Result<CheckResult>
         status: row.try_get::<&str, _>("status")?.parse().map_err(anyhow::Error::msg)?,
         message: row.try_get("message")?,
         details: row.try_get::<Option<&str>, _>("details")?.map(serde_json::from_str).transpose()?,
+        verified_at: row.try_get::<Option<i64>, _>("verified_at")?.map(timestamp_to_date).transpose()?,
     })
 }
 
@@ -667,6 +723,36 @@ mod tests
         // отмененный тоже продолжается
         store.cancel_queued(id).await.unwrap();
         assert!(store.resume(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn verified_document_in_all_reports()
+    {
+        let store = store().await;
+        let day = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
+        let failed = |message: &str| [Outcome::new(CheckKind::Title, CheckStatus::Warning, Some(message.to_owned()), None)];
+        let first = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+        store.save_results(first, &card("1"), &failed("штамп")).await.unwrap();
+        store.save_results(first, &card("2"), &failed("опечатка")).await.unwrap();
+        let second = store.create_report(day, day, ReportTrigger::Manual).await.unwrap().id;
+        store.save_results(second, &card("1"), &failed("штамп")).await.unwrap();
+
+        assert!(store.set_verified("нет такого", true).await.unwrap().is_none());
+        let (at, reports) = store.set_verified("1", true).await.unwrap().unwrap();
+        assert!(at.is_some());
+        // оба отчета с документом, сверенный - один из проблемных
+        assert_eq!(reports.iter().map(|r| (r.id, r.problems, r.verified)).collect::<Vec<_>>(), [(second, 1, 1), (first, 2, 1)]);
+        let (_, results) = store.report(first).await.unwrap().unwrap();
+        let verified = |eo: &str| results.iter().find(|r| r.eo_number == eo).unwrap().verified_at.is_some();
+        assert!(verified("1") && !verified("2"));
+        // повторная отметка не меняет время, повторная проверка отметку не снимает
+        assert_eq!(store.set_verified("1", true).await.unwrap().unwrap().0, at);
+        store.replace_results(first, &card("1"), &failed("штамп")).await.unwrap();
+        assert_eq!(store.reports().await.unwrap().iter().map(|r| r.verified).collect::<Vec<_>>(), [1, 1]);
+
+        let (at, reports) = store.set_verified("1", false).await.unwrap().unwrap();
+        assert!(at.is_none());
+        assert!(reports.iter().all(|r| r.verified == 0));
     }
 
     #[tokio::test]

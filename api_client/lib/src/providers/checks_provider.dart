@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 bool isProblem(CheckStatus status) =>
   status == CheckStatus.warning || status == CheckStatus.failed || status == CheckStatus.error;
 
+///Проблемных документов отчета, не сверенных оператором
+int openProblems(CheckReport report) => report.problems > report.verified ? report.problems - report.verified : 0;
+
 ///Отчет еще выполняется или ждет очереди
 bool isActive(ReportStatus status) => status == ReportStatus.queued || status == ReportStatus.running;
 
@@ -17,14 +20,19 @@ class DocumentChecks
   final int pagesCount;
   final List<CheckResult> results;
   final bool hasProblem;
+  ///когда оператор отметил «сверено»: проверен, ошибкой не является (отметка общая для всех отчетов)
+  String? verifiedAt;
   DocumentChecks(CheckResult first)
     : eoNumber = first.eoNumber,
       docId = first.docId,
       complexName = first.complexName,
       pagesCount = first.pagesCount,
       results = [first],
-      hasProblem = isProblem(first.status);
-  DocumentChecks._(this.eoNumber, this.docId, this.complexName, this.pagesCount, this.results, this.hasProblem);
+      hasProblem = isProblem(first.status),
+      verifiedAt = first.verifiedAt;
+  DocumentChecks._(this.eoNumber, this.docId, this.complexName, this.pagesCount, this.results, this.hasProblem, this.verifiedAt);
+  ///есть проблемы и оператор их еще не сверил
+  bool get needsAttention => hasProblem && verifiedAt == null;
   ///места отличий наименования на первой странице (доли страницы)
   List<Rect> get titleMarks => [
     for (final r in results)
@@ -43,7 +51,7 @@ class DocumentChecks
     return 1;
   }
   DocumentChecks add(CheckResult result) =>
-    DocumentChecks._(eoNumber, docId, complexName, pagesCount, results..add(result), hasProblem || isProblem(result.status));
+    DocumentChecks._(eoNumber, docId, complexName, pagesCount, results..add(result), hasProblem || isProblem(result.status), verifiedAt);
 }
 
 class ChecksProvider extends ChangeNotifier
@@ -67,7 +75,8 @@ class ChecksProvider extends ChangeNotifier
   bool get resultsLoaded => _documentsReportId != null && _documentsReportId == _selectedId;
   bool _onlyProblems = true;
   bool get onlyProblems => _onlyProblems;
-  List<DocumentChecks> get visibleDocuments => _onlyProblems ? _documents.where((d) => d.hasProblem).toList() : _documents;
+  ///«только проблемные» - без сверенных оператором
+  List<DocumentChecks> get visibleDocuments => _onlyProblems ? _documents.where((d) => d.needsAttention).toList() : _documents;
   int get documentsCount => _documents.length;
   final Set<String> _rechecking = {};
   ///документ отчета проверяется повторно
@@ -152,6 +161,21 @@ class ChecksProvider extends ChangeNotifier
   {
     _onlyProblems = value;
     notifyListeners();
+  }
+
+  ///Отметка «сверено» документа поставлена или снята (в любом отчете - она общая)
+  void setVerified(String eoNumber, String? verifiedAt)
+  {
+    var changed = false;
+    for (final doc in _documents)
+    {
+      if (doc.eoNumber == eoNumber && doc.verifiedAt != verifiedAt)
+      {
+        doc.verifiedAt = verifiedAt;
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
   }
 
   void setCancelling(int id)

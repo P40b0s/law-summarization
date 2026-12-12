@@ -164,6 +164,9 @@ pub struct CheckReportInfo
     /// страниц в проверенных документах
     #[serde(default)]
     pub pages_processed: u64,
+    /// из `problems` - сверено оператором (документ проверен, ошибкой не является)
+    #[serde(default)]
+    pub verified: u32,
 }
 
 /// Результат одной проверки одного документа
@@ -178,6 +181,10 @@ pub struct CheckResult
     pub status: CheckStatus,
     pub message: Option<String>,
     pub details: Option<CheckDetails>,
+    /// когда оператор отметил документ «сверено» (проверен, ошибкой не является); отметка общая для
+    /// всех отчетов с документом и переживает повторную проверку
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<Date>,
 }
 
 /// Запуск проверки документов, опубликованных с `from` по `to` включительно
@@ -237,6 +244,16 @@ pub struct RecheckDocumentRequest
 {
     pub report_id: i64,
     pub eo_number: String,
+}
+
+/// Отметка оператора «сверено»: документ проверен, ошибкой не является (`verified = false` - снять).
+/// Всем клиентам приходит событие [`SseMessage::DocumentVerified`](crate::SseMessage::DocumentVerified)
+/// и `CheckReportUpdate` отчетов с документом (число сверенных)
+#[derive(Debug, Deserialize, Serialize)]
+pub struct VerifyDocumentRequest
+{
+    pub eo_number: String,
+    pub verified: bool,
 }
 
 /// Итог повторной проверки документа

@@ -7,6 +7,7 @@ import 'package:api_client/src/services/error_service.dart';
 import 'package:api_client/src/services/health_service.dart';
 import 'package:api_client/src/services/image_viewer_service.dart';
 import 'package:api_client/src/services/task_progress_service.dart';
+import 'package:api_client/src/services/ui_settings_service.dart';
 import 'package:flutter/material.dart';
 
 class EventBus
@@ -28,10 +29,13 @@ class AppServices
   late HealthService healthService;
   late TaskProgressService taskProgressService;
   late ChecksService checksService;
+  late UiSettingsService uiSettingsService;
   AppServices._()
   {
     errorService = ErrorService();
     documentsService = DocumentsService(eventBus: eventBus, errorService: errorService);
+    //подписка до initializeRust: hub отправляет настройки сразу после чтения config.toml
+    uiSettingsService = UiSettingsService(documents: documentsService.provider);
     calendarService = CalendarService(eventBus: eventBus);
     imageViewerService = ImageViewerService(eventBus: eventBus, errorService: errorService);
     healthService = HealthService();
@@ -48,6 +52,7 @@ class AppServices
 
   Future<void> dispose() async 
   {
+    await uiSettingsService.dispose();
     await documentsService.dispose();
     await calendarService.dispose();
     await imageViewerService.dispose();

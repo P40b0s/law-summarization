@@ -11,7 +11,7 @@ use futures::StreamExt;
 use chrono::{Datelike, Days, NaiveDate};
 pub use database::{DbCommand, PageText, start_database_service};
 pub use shared::Document;
-pub use configuration::CoreConfiguration;
+pub use configuration::{CoreConfiguration, PromptsConfiguration};
 use ocr_core::OcrEngine;
 pub use ocr_core::PdfDocument;
 use shared::{DateState, DocumentStatus, SseMessage};
@@ -84,7 +84,7 @@ impl<'a> DocumentPages<'a>
         {
             Ok(text) =>
             {
-                let tokens = ocr_core::estimate_tokens(&text);
+                let tokens = count_tokens(&self.ai, &text).await;
                 (text, tokens)
             }
             Err(e) =>
@@ -155,7 +155,22 @@ impl<'a> DocumentPages<'a>
     {
         let png = self.service.publication_service.get_png(&self.card.id, page).await?;
         let image = ai_core::png_data_url(&png);
-        self.ai.recognize_image(&image, &self.service.configuration.prompts.ocr, Some(0.0)).await
+        let prompt = self.service.prompts.load_full();
+        self.ai.recognize_image(&image, &prompt.ocr, Some(0.0), None).await
+    }
+}
+
+/// Токены текста по токенизатору модели, llama недоступна - оценка по символам (с запасом, фрагменты будут мельче)
+async fn count_tokens(ai: &AiService, text: &str) -> usize
+{
+    match ai.count_tokens(text).await
+    {
+        Ok(tokens) => tokens,
+        Err(e) =>
+        {
+            tracing::debug!("Токены по оценке: {:#}", e);
+            ocr_core::estimate_tokens(text)
+        }
     }
 }
 
@@ -169,7 +184,11 @@ pub struct SummarizationService
     ai_service: AiService,
     /// Tesseract, модель - подстраховка (см. [`DocumentPages`])
     ocr: OcrEngine,
+    /// `prompts` в ней - значения при запуске, текущие - [`Self::prompts`]
     configuration: Arc<CoreConfiguration>,
+    /// промпты меняются из клиента без перезапуска ([`Self::set_prompts`]), чтение без блокировок.
+    /// Документ, который обрабатывается в момент замены, дальше идет с новыми
+    prompts: arc_swap::ArcSwap<PromptsConfiguration>,
     /// внеочередная ретро-проверка (сменились подписанты): цикл обработки просыпается и проверяет `retro_days`
     retro_requested: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
@@ -192,6 +211,7 @@ impl SummarizationService
             databse_service: db_sender,
             ai_service,
             ocr,
+            prompts: arc_swap::ArcSwap::from_pointee(config.prompts.clone()),
             configuration: config,
             events_stream: tokio::sync::broadcast::channel(100).0,
             progress: std::sync::Mutex::new(ProgressState::default()),
@@ -199,6 +219,18 @@ impl SummarizationService
             wake: tokio::sync::Notify::new(),
         })
     }
+    /// Текущие промпты
+    pub fn prompts(&self) -> Arc<PromptsConfiguration>
+    {
+        self.prompts.load_full()
+    }
+
+    /// Новые промпты (уже проверенные), применяются со следующего запроса к модели
+    pub fn set_prompts(&self, prompts: PromptsConfiguration)
+    {
+        self.prompts.store(Arc::new(prompts));
+    }
+
     /// Подписка на события сервиса. Вместе с подпиской возвращается текущий прогресс обработки,
     /// чтобы клиент подключившийся посреди обработки сразу ее видел
     pub fn subscribe_events(&self) -> (Vec<SseMessage>, tokio::sync::broadcast::Receiver<SseMessage>)
@@ -396,12 +428,16 @@ impl SummarizationService
     {
         let context_size = self.ai_service.context_size().await?;
         // 10% запаса на разметку чата и неточность подсчета, плюс место под инструкцию и ответ
-        let prompts = &self.configuration.prompts;
-        let prompt_tokens = [&prompts.summary, &prompts.style, &prompts.ocr_note, &prompts.from_fragments]
-            .into_iter()
-            .chain([&prompts.fragment, &prompts.combine].into_iter().max_by_key(|p| p.len()))
-            .map(|p| ocr_core::estimate_tokens(p))
-            .sum::<usize>() + REQUISITES_PROMPT_TOKENS;
+        let instruction = {
+            let prompts = self.prompts.load();
+            [&prompts.summary, &prompts.style, &prompts.ocr_note, &prompts.from_fragments]
+                .into_iter()
+                .chain([&prompts.fragment, &prompts.combine].into_iter().max_by_key(|p| p.len()))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let prompt_tokens = count_tokens(&self.ai_service, &instruction).await + REQUISITES_PROMPT_TOKENS;
         let context_limit = (context_size / 10 * 9).saturating_sub(prompt_tokens + SUMMARY_MAX_TOKENS as usize);
         let budget = context_limit.min(self.configuration.ai.fragment_tokens);
         // фрагмент должен вмещать хотя бы две страницы или два пересказа (каждый не больше лимита ответа),
@@ -478,8 +514,8 @@ impl SummarizationService
         // весь документ поместился в один фрагмент
         if fragments.is_empty()
         {
-            let prompts = &self.configuration.prompts;
-            let command = format!("{} {} {} Делай на основе следующего текста: {}", requisites::summary_instruction(&prompts.summary, &card.complex_name), prompts.style, prompts.ocr_note, chunk);
+            // guard промптов не держится через await
+            let command = { let prompts = self.prompts.load(); format!("{} {} {} Делай на основе следующего текста: {}", requisites::summary_instruction(&prompts.summary, &card.complex_name), prompts.style, prompts.ocr_note, chunk) };
             let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
             return Ok(requisites::ensure_requisites(&card.complex_name, summary));
         }
@@ -515,8 +551,8 @@ impl SummarizationService
             }
         }
         let parts = fragments.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join("\n\n");
-        let prompts = &self.configuration.prompts;
-        let command = format!("{} {} {} Пересказы: {}", requisites::summary_instruction(&prompts.summary, &card.complex_name), prompts.style, prompts.from_fragments, parts);
+        // guard промптов не держится через await
+        let command = { let prompts = self.prompts.load(); format!("{} {} {} Пересказы: {}", requisites::summary_instruction(&prompts.summary, &card.complex_name), prompts.style, prompts.from_fragments, parts) };
         let summary = self.ai_service.chat(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(requisites::ensure_requisites(&card.complex_name, summary))
     }
@@ -546,20 +582,21 @@ impl SummarizationService
         self.ocr.layout(pdf, page).await
     }
 
-    /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется
-    pub async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str, priority: Priority) -> anyhow::Result<String>
+    /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется.
+    /// `schema` - JSON-схема ответа ([`ai_core::AiService::recognize_image`])
+    pub async fn ask_page(&self, card: &PublicationDocumentCard, page: u32, prompt: &str, schema: Option<&serde_json::Value>, priority: Priority) -> anyhow::Result<String>
     {
         let png = self.publication_service.get_png(&card.id, page).await?;
         let image = ai_core::png_data_url(&png);
-        let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0)).await?;
+        let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0), schema).await?;
         Ok(completion.content)
     }
 
     /// Вопрос модели по изображению `png` (фрагмент страницы) для других подсервисов, ответ не кэшируется
-    pub async fn ask_image(&self, png: &[u8], prompt: &str, priority: Priority) -> anyhow::Result<String>
+    pub async fn ask_image(&self, png: &[u8], prompt: &str, schema: Option<&serde_json::Value>, priority: Priority) -> anyhow::Result<String>
     {
         let image = ai_core::png_data_url(png);
-        let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0)).await?;
+        let completion = self.ai_service.with_priority(priority).recognize_image(&image, prompt, Some(0.0), schema).await?;
         Ok(completion.content)
     }
 
@@ -598,8 +635,8 @@ impl SummarizationService
     {
         let pages = card.pages_count;
         let document = requisites::first_line(&card.complex_name).unwrap_or("документ");
-        let prompts = &self.configuration.prompts;
-        let command = format!("{} {} {} Текст фрагмента: {}", prompts.fragment(document, first_page, last_page, pages), prompts.style, prompts.ocr_note, text);
+        // guard промптов не держится через await
+        let command = { let prompts = self.prompts.load(); format!("{} {} {} Текст фрагмента: {}", prompts.fragment(document, first_page, last_page, pages), prompts.style, prompts.ocr_note, text) };
         let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(Fragment
         {
@@ -611,8 +648,8 @@ impl SummarizationService
     /// Объединяет несколько пересказов последовательных фрагментов в один
     async fn combine_fragments(&self, fragments: &str) -> anyhow::Result<Fragment>
     {
-        let prompts = &self.configuration.prompts;
-        let command = format!("{} {} Пересказы: {}", prompts.combine, prompts.style, fragments);
+        // guard промптов не держится через await
+        let command = { let prompts = self.prompts.load(); format!("{} {} Пересказы: {}", prompts.combine, prompts.style, fragments) };
         let completion = self.ai_service.chat_completion(vec![AiService::user_message(command)], Some(0.0)).await?;
         Ok(Fragment
         {
@@ -907,7 +944,7 @@ use utilites::Date;
             {
                 let png = service.get_png(&doc.id, page).await.unwrap();
                 let image = ai_core::png_data_url(&png);
-                let text = ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0)).await.unwrap().content;
+                let text = ai_service.recognize_image(&image, "Распознай весь текст с этого изображения. Запиши его в markdown формате, используй заголовки списки и таблицы, вместо '\n' используй кодировку юникода U+000A, без комментариев, закончи, когда текст на изображении кончится", Some(0.0), None).await.unwrap().content;
                 std::fs::write(format!("document_{}_page_{}.png", doc.number, page), &png).unwrap();
                 std::fs::write(format!("document_{}_page_{}.md", doc.number, page), &text).unwrap();
                 texts.push_str(&text);

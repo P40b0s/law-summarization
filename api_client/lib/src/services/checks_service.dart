@@ -26,6 +26,7 @@ class ChecksService
     _subs.add(CheckReportUpdated.rustSignalStream.listen((pack) => _onUpdated(pack.message.report)));
     _subs.add(CheckStarted.rustSignalStream.listen((pack) => _onStarted(pack.message.reportId)));
     _subs.add(DocumentRechecked.rustSignalStream.listen((pack) => _onRechecked(pack.message)));
+    _subs.add(DocumentVerified.rustSignalStream.listen((pack) => _onVerified(pack.message)));
     _subs.add(CheckReportDeleted.rustSignalStream.listen((pack) => _onDeleted(pack.message.id)));
     refreshReports();
   }
@@ -71,6 +72,30 @@ class ChecksService
   {
     if (provider.selectedId == id) viewer.provider.noDocument();
     provider.remove(id);
+  }
+
+  ///отметка «сверено» отправлена с этого клиента: по ее итогу - уведомление
+  final Set<String> _verifying = {};
+
+  ///Отметка «сверено» (документ проверен, ошибкой не является) или ее снятие
+  void verify(DocumentChecks doc, bool verified)
+  {
+    _verifying.add(doc.eoNumber);
+    VerifyDocumentRequest(eoNumber: doc.eoNumber, verified: verified).sendSignalToRust();
+  }
+
+  void _onVerified(DocumentVerified message)
+  {
+    provider.setVerified(message.eoNumber, message.verifiedAt);
+    if (_verifying.remove(message.eoNumber))
+    {
+      _errorService.spawnError(message.verifiedAt == null
+          ? 'Документ ${message.eoNumber}: отметка «сверено» снята, он снова среди проблемных'
+          : 'Документ ${message.eoNumber} сверен и убран из проблемных',
+        severity: ErrorSeverity.success);
+    }
+    //сверенный документ пропал из списка - открывается первый видимый
+    _selectVisible();
   }
 
   ///Повторная проверка документа выбранного отчета: заново с портала и без кэша распознавания

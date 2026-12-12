@@ -16,7 +16,8 @@ pub use pdf::{GrayPage, PdfDocument};
 pub use tesseract::{GrayImage, Layout, Recognized, Symbol, Tesseract};
 
 /// Оценка числа токенов текста для модели (Qwen) без запроса к ней: по замеру на страницах портала
-/// 1.84..2.90 символа на токен (в среднем 2.43), берется 1.8 - фрагменты не переполнят контекст
+/// 1.84..2.90 символа на токен (в среднем 2.43), берется 1.8 - фрагменты не переполнят контекст.
+/// Суммаризация считает токены точно (`/tokenize` llama-server), оценка - если llama недоступна
 pub fn estimate_tokens(text: &str) -> usize
 {
     (text.chars().count() * 5).div_ceil(9)

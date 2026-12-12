@@ -7,7 +7,7 @@ mod scheduler;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-pub use client::{AiService, ChatCompletionRequest, Completion, Message, MessageWithContent, SlotsStatus, Usage, PAGE_MAX_TOKENS, SUMMARY_MAX_TOKENS};
+pub use client::{json_schema_format, AiService, ChatCompletionRequest, Completion, Message, MessageWithContent, SlotsStatus, Usage, PAGE_MAX_TOKENS, SUMMARY_MAX_TOKENS};
 pub use configuration::AiConfiguration;
 pub use scheduler::{HighPrioritySession, Priority};
 

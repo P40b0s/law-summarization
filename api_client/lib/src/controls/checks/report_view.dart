@@ -96,7 +96,7 @@ class ReportView extends StatelessWidget
   }
 }
 
-///Проблемные результаты списка (с учетом фильтра) в буфер обмена JSON-массивом: ссылка на документ и место ошибки
+///Проблемные документы списка (с учетом фильтра) в буфер обмена текстом: наименование, номер опубликования, ошибки
 Widget _copyProblemsButton(BuildContext context, ChecksProvider provider)
 {
   final documents = provider.visibleDocuments;
@@ -104,7 +104,7 @@ Widget _copyProblemsButton(BuildContext context, ChecksProvider provider)
   return IconButton(
     tooltip: count == 0
       ? 'Нет ошибок для копирования'
-      : 'Скопировать ошибки ($count) в буфер обмена: ссылка на документ, проверка, место ошибки',
+      : 'Скопировать ошибки ($count) в буфер обмена: наименование, номер опубликования, ошибка',
     icon: const Icon(Icons.copy_all_outlined),
     onPressed: count == 0 ? null : () async
     {
@@ -135,6 +135,24 @@ class _DocumentCard extends StatelessWidget
       tooltip: 'Проверить повторно: документ заново берется с портала, страницы распознаются заново',
       icon: const Icon(Icons.replay),
       onPressed: () => service.recheck(doc),
+    );
+  }
+
+  ///«Сверено»: документ проверен оператором, ошибкой не является - пропадает из проблемных. Повторное
+  ///нажатие (при выключенном фильтре) снимает отметку
+  Widget _verifyButton(BuildContext context)
+  {
+    final service = context.appServices.checksService;
+    final verifiedAt = doc.verifiedAt;
+    return IconButton(
+      visualDensity: VisualDensity.compact,
+      tooltip: verifiedAt == null
+        ? 'Сверено: документ проверен, ошибкой не является - убрать из проблемных'
+        : 'Сверено ${formatDateTime(verifiedAt)}: документ проверен, ошибкой не является. Нажмите, чтобы снять отметку и вернуть в проблемные',
+      icon: verifiedAt == null
+        ? const Icon(Icons.verified_outlined)
+        : Icon(Icons.verified, color: Colors.green.shade700),
+      onPressed: () => service.verify(doc, verifiedAt == null),
     );
   }
 
@@ -188,6 +206,7 @@ class _DocumentCard extends StatelessWidget
             ),
             const SizedBox(height: 6),
             for (final result in doc.results) _ResultRow(doc: doc, result: result),
+            if (doc.hasProblem) Align(alignment: Alignment.centerRight, child: _verifyButton(context)),
           ],
         ),
         ),

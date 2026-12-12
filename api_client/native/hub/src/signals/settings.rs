@@ -1,4 +1,4 @@
-//! Сигналы окна «Подписанты»: кто суммаризируется, справочники портала для выбора
+//! Сигналы окон «Подписанты» (кто суммаризируется, справочники портала для выбора) и «Промпты суммаризации»
 use rinf::{DartSignal, RustSignal, SignalPiece};
 use serde::{Deserialize, Serialize};
 
@@ -92,5 +92,53 @@ impl From<NamedItem> for shared::NamedItem
     fn from(v: NamedItem) -> Self
     {
         Self { id: v.id, name: v.name }
+    }
+}
+
+#[derive(Deserialize, DartSignal)]
+pub struct PromptsRequest {}
+
+/// Промпты суммаризации: ответ на запрос и на сохранение (`saved`)
+#[derive(Serialize, RustSignal)]
+pub struct PromptsResponse
+{
+    pub prompts: Prompts,
+    /// значения по умолчанию, для кнопки «по умолчанию»
+    pub defaults: Prompts,
+    /// ответ на сохранение: применены и записаны в config.toml
+    pub saved: bool,
+}
+
+/// Сохранение, ответ [`PromptsResponse`] с `saved`, отказ - ошибка
+#[derive(Deserialize, DartSignal)]
+pub struct SavePromptsRequest
+{
+    pub prompts: Prompts,
+}
+
+/// `shared::PromptsSettings`
+#[derive(Serialize, Deserialize, SignalPiece)]
+pub struct Prompts
+{
+    pub summary: String,
+    pub style: String,
+    pub ocr_note: String,
+    pub fragment: String,
+    pub combine: String,
+    pub from_fragments: String,
+    pub ocr: String,
+}
+impl From<shared::PromptsSettings> for Prompts
+{
+    fn from(v: shared::PromptsSettings) -> Self
+    {
+        Self { summary: v.summary, style: v.style, ocr_note: v.ocr_note, fragment: v.fragment, combine: v.combine, from_fragments: v.from_fragments, ocr: v.ocr }
+    }
+}
+impl From<Prompts> for shared::PromptsSettings
+{
+    fn from(v: Prompts) -> Self
+    {
+        Self { summary: v.summary, style: v.style, ocr_note: v.ocr_note, fragment: v.fragment, combine: v.combine, from_fragments: v.from_fragments, ocr: v.ocr }
     }
 }

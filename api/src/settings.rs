@@ -1,4 +1,4 @@
-//! Параметры, которые меняются из клиента: подбираемые параметры проверок и подписанты суммаризации.
+//! Параметры, которые меняются из клиента: подбираемые параметры проверок, подписанты и промпты суммаризации.
 //! Применяются без перезапуска и сохраняются в config.toml через `toml_edit`: комментарии и остальные
 //! параметры остаются как были
 
@@ -7,7 +7,7 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 use anyhow::Context;
 use checker_core::CheckerService;
 use publication_core::{PortalService, SignatoryFilter};
-use shared::{CheckerSettings, NamedItem, SignatoriesSettings, SignatorySettings};
+use shared::{CheckerSettings, NamedItem, PromptsResponse, PromptsSettings, SignatoriesSettings, SignatorySettings};
 use summarization_core::SummarizationService;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, TableLike, Value};
 use tracing::{info, warn};
@@ -72,6 +72,27 @@ impl SettingsService
         info!("Параметры проверок сохранены в {}", self.path.display());
         warn_env_overrides("APP_CHECKER__");
         Ok(settings)
+    }
+
+    pub fn prompts(&self) -> PromptsResponse
+    {
+        PromptsResponse { prompts: PromptsSettings::clone(&self.summarization.prompts()), defaults: PromptsSettings::default() }
+    }
+
+    /// Проверяет, сохраняет в файл и применяет со следующего запроса к модели
+    pub async fn save_prompts(&self, prompts: PromptsSettings) -> Result<PromptsResponse, SaveError>
+    {
+        let mut errors = Vec::new();
+        prompts.validate(&mut errors);
+        if !errors.is_empty()
+        {
+            return Err(SaveError::Invalid(errors));
+        }
+        self.edit_file(|document| write_prompts(document, &prompts)).await?;
+        self.summarization.set_prompts(prompts);
+        info!("Промпты суммаризации сохранены в {}", self.path.display());
+        warn_env_overrides("APP_PROMPTS__");
+        Ok(self.prompts())
     }
 
     /// Подписанты суммаризации или проверок с наименованиями из справочника портала
@@ -268,6 +289,35 @@ fn write_checker(document: &mut DocumentMut, settings: &CheckerSettings) -> anyh
     Ok(())
 }
 
+/// `[prompts]`: промпт, совпадающий со значением по умолчанию, удаляется из файла - тогда улучшение промпта
+/// по умолчанию в новой версии сервиса применится без правки config.toml
+fn write_prompts(document: &mut DocumentMut, prompts: &PromptsSettings) -> anyhow::Result<()>
+{
+    let defaults = PromptsSettings::default();
+    let section = table(document.as_table_mut(), "prompts")?;
+    let all = [
+        ("summary", &prompts.summary, &defaults.summary),
+        ("style", &prompts.style, &defaults.style),
+        ("ocr_note", &prompts.ocr_note, &defaults.ocr_note),
+        ("fragment", &prompts.fragment, &defaults.fragment),
+        ("combine", &prompts.combine, &defaults.combine),
+        ("from_fragments", &prompts.from_fragments, &defaults.from_fragments),
+        ("ocr", &prompts.ocr, &defaults.ocr),
+    ];
+    for (key, value, default) in all
+    {
+        if value == default
+        {
+            section.remove(key);
+        }
+        else
+        {
+            set(section, key, value.as_str().into());
+        }
+    }
+    Ok(())
+}
+
 /// Таблица `key` в `parent`, создается если нет. Обычная `[a.b]`, inline `{ }` и dotted `a.b.c = ` - все подходят
 fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> anyhow::Result<&'a mut dyn TableLike>
 {
@@ -409,5 +459,30 @@ mod tests
         let config: Config = Figment::new().merge(Toml::string(&written)).extract().unwrap();
         assert_eq!(config.checker.settings(), settings());
         assert_eq!(config.checker.report_days, 7);
+    }
+
+    #[test]
+    fn writes_only_changed_prompts()
+    {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../config.toml")).unwrap();
+        let mut document: DocumentMut = text.parse().unwrap();
+        let mut prompts = PromptsSettings { style: "Пиши полностью, \"без\" сокращений.\nВторая строка".to_owned(), ..PromptsSettings::default() };
+        write_prompts(&mut document, &prompts).unwrap();
+        let written = document.to_string();
+        // закомментированные значения по умолчанию в примере остались, записан только измененный
+        assert!(written.contains("# summary = \"Составь краткое содержание"), "{written}");
+        assert!(!written.contains("\nsummary = "), "{written}");
+        #[derive(serde::Deserialize)]
+        struct Config { #[serde(default)] prompts: PromptsSettings }
+        let config: Config = Figment::new().merge(Toml::string(&written)).extract().unwrap();
+        assert_eq!(config.prompts, prompts);
+
+        // вернули по умолчанию - ключ удаляется
+        prompts.style = PromptsSettings::default().style;
+        write_prompts(&mut document, &prompts).unwrap();
+        let written = document.to_string();
+        assert!(!written.contains("\nstyle = "), "{written}");
+        let config: Config = Figment::new().merge(Toml::string(&written)).extract().unwrap();
+        assert_eq!(config.prompts, PromptsSettings::default());
     }
 }

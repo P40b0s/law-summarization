@@ -7,7 +7,7 @@ use messages::prelude::Context;
 use tokio::spawn;
 
 use rinf::RustSignal;
-use crate::{configuration::Configuration, signals::{ErrorSeverity, ErrorSignal}};
+use crate::{configuration::Configuration, signals::{ErrorSeverity, ErrorSignal, UiSettingsLoaded}};
 
 // Uncomment below to target the web.
 // use tokio_with_wasm::alias as tokio;
@@ -31,6 +31,7 @@ pub async fn create_actors()
                 tracing::warn!("{warning}");
                 ErrorSignal { error: warning, severity: ErrorSeverity::Warning }.send_signal_to_dart();
             }
+            UiSettingsLoaded { settings: cfg.ui.into() }.send_signal_to_dart();
             Arc::new(cfg)
         },
         Err(e) =>
