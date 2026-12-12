@@ -696,9 +696,16 @@ impl<'a> TitleZone<'a>
                 self.preamble.iter().any(|p| text.starts_with(p.trim())).then_some(start + (line.len() - text.len()))
             })
             .map(|byte| page.offsets.partition_point(|&o| o < byte));
+        // строка с постановляющим словом - целиком не наименование: «Правительство Магаданской области
+        // п о с т а н о в л я е т:» - иначе хвост наименования карточки выравнивается на слова этой строки
         let operative = self.operative.iter()
             .filter_map(|word| page.chars.windows(word.len()).position(|w| w == word.as_slice()))
-            .min();
+            .min()
+            .map(|at|
+            {
+                let line = raw[..page.offsets[at]].rfind('\n').map_or(0, |n| n + 1);
+                page.offsets.partition_point(|&o| o < line)
+            });
         preamble.into_iter().chain(operative).min()
     }
 }
@@ -1697,6 +1704,20 @@ mod tests
         let diffs = differences(&expected.chars, &page.chars[found.start..found.end]);
         let shown = page.fragment(raw, (diffs[0].text.0 + found.start, diffs[0].text.1 + found.start), (found.start, found.end));
         assert_eq!(shown, "[6] распределении");
+    }
+
+    /// Строка с постановляющим словом не входит в зону: в карточке длиннее (название изменяемого акта), отличия -
+    /// хвост карточки, а не слова строки «Правительство Магаданской области постановляет»
+    #[test]
+    fn operative_line_is_outside_zone()
+    {
+        let raw = "ПРАВИТЕЛЬСТВО МАГАДАНСКОЙ ОБЛАСТИ\nПОСТАНОВЛЕНИЕ\nот «2» марта 2026 г. № 92-пп\nг. Магадан\n\
+            О внесении изменений в постановление\nПравительства Магаданской области\nот 13 февраля 2025 г. № 43-пп\n\
+            Правительство Магаданской области п о с т а н о в л я е т:\n1. Внести в постановление";
+        let cfg = TitleConfiguration::default();
+        let page = Normalized::new(raw);
+        let end = TitleZone::new(&cfg).end(&page, raw).unwrap();
+        assert!(page.chars[..end].iter().collect::<String>().ends_with("43пп"), "{:?}", page.chars[..end].iter().collect::<String>());
     }
 
     /// Штамп вклеен в строки наименования, вырезка детектора - без штампа: берется вырезка, рамки - ее символов
