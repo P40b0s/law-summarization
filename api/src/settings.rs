@@ -280,6 +280,10 @@ fn write_checker(document: &mut DocumentMut, settings: &CheckerSettings) -> anyh
     set(table_blank, "margin_percent", i64::from(blank.margin_percent).into());
     set(table_blank, "mark_max_width_percent", float(blank.mark_max_width_percent));
     set(table_blank, "mark_max_height_percent", float(blank.mark_max_height_percent));
+    set(table_blank, "pale_enabled", blank.pale_enabled.into());
+    set(table_blank, "pale_threshold", i64::from(blank.pale_threshold).into());
+    set(table_blank, "pale_dark_percent", float(blank.pale_dark_percent));
+    set(table_blank, "pale_pages_percent", float(blank.pale_pages_percent));
     let title = &settings.title;
     // в inline-таблице `title = { ... }` вложенная таблица тоже inline: обычная `[...]` в ней не записывается
     let title_inline = checker.get("title").is_some_and(Item::is_inline_table);
@@ -428,6 +432,8 @@ mod tests
         settings.max_pdf_mb = 500;
         settings.blank_page.min_ink_ratio = 0.0003;
         settings.blank_page.mark_max_width_percent = 7.5;
+        settings.blank_page.pale_dark_percent = 10.0;
+        settings.blank_page.pale_pages_percent = 50.0;
         settings.title.warning_similarity = [0.7, 0.92];
         settings.title.model_second_opinion = false;
         settings.title.preamble = vec!["В соответствии".to_owned(), "Руководствуясь".to_owned()];

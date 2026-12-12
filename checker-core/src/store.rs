@@ -620,7 +620,7 @@ mod tests
         assert!(store.claim(id).await.unwrap().is_none(), "отчет берется из очереди один раз");
         store.set_documents(id, 2, 6, 0, 0).await.unwrap();
         let blank = Outcome::new(CheckKind::BlankPages, CheckStatus::Failed, Some("Пустые страницы: 2".to_owned()),
-            Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
+            Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3, pale_pages: vec![] }));
         store.save_results(id, &card("1"), &[blank]).await.unwrap();
         let progress = store.save_results(id, &card("2"), &[Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None, None)]).await.unwrap();
         assert_eq!((progress.documents, progress.processed, progress.problems), (2, 2, 1));
@@ -632,14 +632,14 @@ mod tests
         assert_eq!(report.status, ReportStatus::Done);
         // последний проверенный сверху
         assert_eq!(results.iter().map(|r| r.eo_number.as_str()).collect::<Vec<_>>(), ["2", "1"]);
-        assert_eq!(results[1].details, Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3 }));
+        assert_eq!(results[1].details, Some(CheckDetails::BlankPages { blank_pages: vec![2], error_pages: vec![], pages_checked: 3, pale_pages: vec![] }));
         assert_eq!(store.reports().await.unwrap().len(), 1);
 
         // повторная проверка: проблемный документ стал валидным
         assert!(store.has_document(id, "1").await.unwrap());
         assert!(!store.has_document(id, "3").await.unwrap());
         let fixed = Outcome::new(CheckKind::BlankPages, CheckStatus::Passed, None,
-            Some(CheckDetails::BlankPages { blank_pages: vec![], error_pages: vec![], pages_checked: 3 }));
+            Some(CheckDetails::BlankPages { blank_pages: vec![], error_pages: vec![], pages_checked: 3, pale_pages: vec![] }));
         let report = store.replace_results(id, &card("1"), &[fixed]).await.unwrap();
         assert_eq!((report.processed, report.problems), (2, 0));
         let (_, results) = store.report(id).await.unwrap().unwrap();

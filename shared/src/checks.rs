@@ -97,6 +97,10 @@ pub enum CheckDetails
         /// страницы, которые не удалось скачать или прочитать
         error_pages: Vec<u32>,
         pages_checked: u32,
+        /// бледные страницы (текст серый, почти без темных пикселей): плохое качество скана, распознавание
+        /// и проверка пустых страниц на таких ненадежны. Нет в старых отчетах
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pale_pages: Vec<u32>,
     },
     Title
     {
@@ -302,6 +306,15 @@ pub struct BlankPageSettings
     /// в рамку не больше этой ширины и высоты, % от размера страницы. 0 - правило отключено
     pub mark_max_width_percent: f32,
     pub mark_max_height_percent: f32,
+    /// бледный скан - предупреждение «плохое качество скана». Страница бледная: текст есть (не пустая), но темнее
+    /// `pale_threshold` среди него меньше `pale_dark_percent` %. У бледного скана текст серым 128 (темного 0-10%),
+    /// у нормального 60-90% (серые только края букв), у таблиц тонким шрифтом 15-25% (сглаживание при 75 dpi)
+    pub pale_enabled: bool,
+    pub pale_threshold: u8,
+    pub pale_dark_percent: f32,
+    /// документ - плохого качества, если бледных страниц не меньше, % от всех: отдельные страницы тонким
+    /// шрифтом в большом документе - не плохой скан
+    pub pale_pages_percent: f32,
 }
 
 impl Default for BlankPageSettings
@@ -315,6 +328,10 @@ impl Default for BlankPageSettings
             margin_percent: 5,
             mark_max_width_percent: 8.0,
             mark_max_height_percent: 3.0,
+            pale_enabled: true,
+            pale_threshold: 120,
+            pale_dark_percent: 12.0,
+            pale_pages_percent: 30.0,
         }
     }
 }
@@ -420,6 +437,10 @@ impl CheckerSettings
         check(blank.margin_percent < 50, "checker.blank_page.margin_percent должен быть меньше 50");
         check((0.0..=100.0).contains(&blank.mark_max_width_percent), "checker.blank_page.mark_max_width_percent должен быть от 0 до 100");
         check((0.0..=100.0).contains(&blank.mark_max_height_percent), "checker.blank_page.mark_max_height_percent должен быть от 0 до 100");
+        check(blank.pale_threshold > 0 && blank.pale_threshold <= blank.ink_threshold,
+            "checker.blank_page.pale_threshold должен быть больше 0 и не больше ink_threshold");
+        check((0.0..=100.0).contains(&blank.pale_dark_percent), "checker.blank_page.pale_dark_percent должен быть от 0 до 100");
+        check((0.0..=100.0).contains(&blank.pale_pages_percent), "checker.blank_page.pale_pages_percent должен быть от 0 до 100");
         let [from, to] = self.title.warning_similarity;
         check((0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) && from <= to,
             "checker.title.warning_similarity должен быть [от, до], 0 <= от <= до <= 1");

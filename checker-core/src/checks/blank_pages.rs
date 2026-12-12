@@ -25,6 +25,7 @@ pub async fn run(pdf: &PdfDocument, card: &PublicationDocumentCard, cfg: BlankPa
         return Outcome::new(CheckKind::BlankPages, CheckStatus::Error, Some("В PDF документа 0 страниц".to_owned()), None);
     }
     let mut blank_pages = Vec::new();
+    let mut pale_pages = Vec::new();
     let mut error_pages = Vec::new();
     let mut first_error = None;
     let mut pages = futures::stream::iter(1..=pages_count)
@@ -45,6 +46,7 @@ pub async fn run(pdf: &PdfDocument, card: &PublicationDocumentCard, cfg: BlankPa
         match result
         {
             Ok(ink) if ink.is_blank(&cfg) => blank_pages.push(page),
+            Ok(ink) if ink.is_pale(&cfg) => pale_pages.push(page),
             Ok(_) => (),
             Err(e) =>
             {
@@ -55,14 +57,27 @@ pub async fn run(pdf: &PdfDocument, card: &PublicationDocumentCard, cfg: BlankPa
         }
     }
     blank_pages.sort_unstable();
-    error_pages.sort_unstable();
-    let (status, message) = match (first_error, blank_pages.is_empty())
+    pale_pages.sort_unstable();
+    // плохой скан - признак документа: несколько страниц тонким шрифтом в большом документе не считаются
+    if (pale_pages.len() as f32) * 100.0 < cfg.pale_pages_percent * pages_count as f32
     {
-        (Some(e), _) => (CheckStatus::Error, Some(format!("Не удалось проверить страницы {}: {}", join(&error_pages), e))),
-        (None, false) => (CheckStatus::Failed, Some(format!("Пустые страницы: {}", join(&blank_pages)))),
-        (None, true) => (CheckStatus::Passed, None),
+        pale_pages.clear();
+    }
+    error_pages.sort_unstable();
+    let (status, mut message) = match (first_error, blank_pages.is_empty(), pale_pages.is_empty())
+    {
+        (Some(e), _, _) => (CheckStatus::Error, Some(format!("Не удалось проверить страницы {}: {}", join(&error_pages), e))),
+        (None, false, _) => (CheckStatus::Failed, Some(format!("Пустые страницы: {}", join(&blank_pages)))),
+        // пустых нет, но скан бледный: на таких страницах и пустые находятся ненадежно - оператор смотрит
+        (None, true, false) => (CheckStatus::Warning, None),
+        (None, true, true) => (CheckStatus::Passed, None),
     };
-    let details = CheckDetails::BlankPages { blank_pages, error_pages, pages_checked: pages_count };
+    if !pale_pages.is_empty()
+    {
+        let pale = format!("Плохое качество скана, бледные страницы: {}", join(&pale_pages));
+        message = Some(match message { Some(m) => format!("{m}. {pale}"), None => pale });
+    }
+    let details = CheckDetails::BlankPages { blank_pages, error_pages, pages_checked: pages_count, pale_pages };
     Outcome::new(CheckKind::BlankPages, status, message, Some(details))
 }
 
@@ -86,6 +101,8 @@ pub struct PageInk
 {
     /// доля темных пикселей
     pub ratio: f32,
+    /// доля по-настоящему темных (темнее `pale_threshold`) среди темных: у бледного скана почти 0
+    pub dark_share: f32,
     /// рамка, в которую умещаются все темные пиксели, % от ширины и высоты страницы
     pub box_width_percent: f32,
     pub box_height_percent: f32,
@@ -99,6 +116,12 @@ impl PageInk
         self.ratio < cfg.min_ink_ratio
             || (self.box_width_percent <= cfg.mark_max_width_percent && self.box_height_percent <= cfg.mark_max_height_percent)
     }
+
+    /// Бледная: текст серый, почти без темных пикселей (плохое качество скана). Пустая страница не бледная
+    pub fn is_pale(&self, cfg: &BlankPageConfiguration) -> bool
+    {
+        cfg.pale_enabled && !self.is_blank(cfg) && self.dark_share * 100.0 < cfg.pale_dark_percent
+    }
 }
 
 /// Анализ страницы в оттенках серого (8 бит на пиксель, строки подряд): доля темных пикселей и рамка вокруг них,
@@ -110,8 +133,7 @@ pub fn gray_ink(pixels: &[u8], width: usize, height: usize, cfg: &BlankPageConfi
         bail!("Размер изображения {}x{} не совпадает с числом пикселей {}", width, height, pixels.len());
     }
     let area = Area::new(width, height, cfg.margin_percent);
-    let threshold = cfg.ink_threshold;
-    Ok(area.page_ink(&area.count::<1>(pixels, |[l]| l < threshold), height))
+    Ok(area.page_ink(&area.count::<1>(pixels, |[l]| l, cfg), height))
 }
 
 /// Анализ страницы PNG (картинки `GetImage`): для сверки с PDF и анализа локальных файлов
@@ -131,14 +153,13 @@ pub fn page_ink(png: &[u8], cfg: &BlankPageConfiguration) -> anyhow::Result<Page
         let pixels = &mut pixels[..size];
         decoder.decode_into(pixels).map_err(|e| anyhow!("Ошибка декодирования PNG: {:?}", e))?;
         let area = Area::new(width, height, cfg.margin_percent);
-        let threshold = cfg.ink_threshold;
         let ink: Ink = match colorspace
         {
-            ColorSpace::Luma => area.count::<1>(pixels, |[l]| l < threshold),
+            ColorSpace::Luma => area.count::<1>(pixels, |[l]| l, cfg),
             // прозрачное считаем белым фоном
-            ColorSpace::LumaA => area.count::<2>(pixels, |[l, a]| on_white(l, a) < threshold),
-            ColorSpace::RGB => area.count::<3>(pixels, |[r, g, b]| luma(r, g, b) < threshold),
-            ColorSpace::RGBA => area.count::<4>(pixels, |[r, g, b, a]| on_white(luma(r, g, b), a) < threshold),
+            ColorSpace::LumaA => area.count::<2>(pixels, |[l, a]| on_white(l, a), cfg),
+            ColorSpace::RGB => area.count::<3>(pixels, |[r, g, b]| luma(r, g, b), cfg),
+            ColorSpace::RGBA => area.count::<4>(pixels, |[r, g, b, a]| on_white(luma(r, g, b), a), cfg),
             other => bail!("Неподдерживаемое цветовое пространство PNG: {:?}", other),
         };
         Ok(area.page_ink(&ink, height))
@@ -160,19 +181,23 @@ impl Area
         let my = height * margin_percent as usize / 100;
         Self { width, x: (mx, width - mx), y: (my, height - my) }
     }
-    /// Один проход по области: темные пиксели по рядам и столбцам
-    fn count<const N: usize>(&self, pixels: &[u8], is_ink: impl Fn([u8; N]) -> bool) -> Ink
+    /// Один проход по области: темные пиксели (ярче `ink_threshold` - нет) по рядам и столбцам и сколько
+    /// из них темнее `pale_threshold`. `luma` - яркость пикселя
+    fn count<const N: usize>(&self, pixels: &[u8], luma: impl Fn([u8; N]) -> u8, cfg: &BlankPageConfiguration) -> Ink
     {
-        let mut ink = Ink { pixels: 0, rows: vec![0; self.y.1 - self.y.0], cols: vec![0; self.x.1 - self.x.0] };
+        let (threshold, dark) = (cfg.ink_threshold, cfg.pale_threshold);
+        let mut ink = Ink { pixels: 0, dark: 0, rows: vec![0; self.y.1 - self.y.0], cols: vec![0; self.x.1 - self.x.0] };
         let rows = pixels.chunks_exact(self.width * N).skip(self.y.0).take(self.y.1 - self.y.0);
         for (row, row_ink) in rows.zip(ink.rows.iter_mut())
         {
             for (&p, col_ink) in row[self.x.0 * N..self.x.1 * N].as_chunks::<N>().0.iter().zip(ink.cols.iter_mut())
             {
-                if is_ink(p)
+                let l = luma(p);
+                if l < threshold
                 {
                     *col_ink += 1;
                     *row_ink += 1;
+                    ink.dark += usize::from(l < dark);
                 }
             }
             ink.pixels += *row_ink as usize;
@@ -185,13 +210,14 @@ impl Area
         let area = (self.x.1 - self.x.0) * (self.y.1 - self.y.0);
         if ink.pixels == 0 || area == 0
         {
-            return PageInk { ratio: 0.0, box_width_percent: 0.0, box_height_percent: 0.0 };
+            return PageInk { ratio: 0.0, dark_share: 0.0, box_width_percent: 0.0, box_height_percent: 0.0 };
         }
         let trim = ink.pixels * BOX_TRIM_PERCENT / 100;
         let (x, y) = (trimmed(&ink.cols, trim), trimmed(&ink.rows, trim));
         PageInk
         {
             ratio: ink.pixels as f32 / area as f32,
+            dark_share: ink.dark as f32 / ink.pixels as f32,
             box_width_percent: (x.1 - x.0 + 1) as f32 * 100.0 / self.width as f32,
             box_height_percent: (y.1 - y.0 + 1) as f32 * 100.0 / height as f32,
         }
@@ -202,6 +228,8 @@ impl Area
 struct Ink
 {
     pixels: usize,
+    /// темнее `pale_threshold`
+    dark: usize,
     rows: Vec<u32>,
     cols: Vec<u32>,
 }
@@ -323,7 +351,14 @@ mod tests
             }
         }
         let ink = analyze(&pixels, ColorSpace::Luma);
-        assert!(!ink.is_blank(&BlankPageConfiguration::default()), "{ink:?}");
+        let cfg = BlankPageConfiguration::default();
+        assert!(!ink.is_blank(&cfg), "{ink:?}");
+        // но бледная: плохое качество скана
+        assert!(ink.is_pale(&cfg), "{ink:?}");
+        assert!(!ink.is_pale(&BlankPageConfiguration { pale_enabled: false, ..cfg }));
+        // обычный черный текст не бледный, пустая страница тоже
+        assert!(!analyze(&page(200, 8), ColorSpace::Luma).is_pale(&cfg));
+        assert!(!analyze(&page(0, 0), ColorSpace::Luma).is_pale(&cfg));
         // светло-серый фон скана (192) - не текст
         let mut background = page(0, 0);
         background[W * 100..W * 700].fill(192);
@@ -514,7 +549,7 @@ mod tests
         let outcome = run(&white, &card, cfg, 2).await;
         assert_eq!(outcome.status, CheckStatus::Failed);
         assert_eq!(outcome.message.as_deref(), Some("Пустые страницы: 1, 2, 3"));
-        assert_eq!(outcome.details, Some(CheckDetails::BlankPages { blank_pages: vec![1, 2, 3], error_pages: vec![], pages_checked: 3 }));
+        assert_eq!(outcome.details, Some(CheckDetails::BlankPages { blank_pages: vec![1, 2, 3], error_pages: vec![], pages_checked: 3, pale_pages: vec![] }));
         let text = PdfDocument::open(crate::tests::test_pdf(2, true)).unwrap();
         assert_eq!(run(&text, &card, cfg, 2).await.status, CheckStatus::Passed);
     }

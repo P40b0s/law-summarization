@@ -14,6 +14,7 @@ CheckResult result(String eo, CheckStatus status, {String? verifiedAt}) =>
     message: 'Совпадает на 95.4%',
     pages: const [1],
     errorPages: const [],
+    palePages: const [],
     differences: const [],
     modelDifferences: const [],
     verifiedAt: verifiedAt,

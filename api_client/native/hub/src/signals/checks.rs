@@ -88,6 +88,11 @@ pub struct CheckerSettings
     pub margin_percent: u8,
     pub mark_max_width_percent: f32,
     pub mark_max_height_percent: f32,
+    /// бледный скан - предупреждение «плохое качество скана»
+    pub pale_enabled: bool,
+    pub pale_threshold: u8,
+    pub pale_dark_percent: f32,
+    pub pale_pages_percent: f32,
     pub title_enabled: bool,
     /// ниже - `failed`
     pub warning_from: f32,
@@ -123,6 +128,10 @@ impl From<shared::CheckerSettings> for CheckerSettings
             margin_percent: blank.margin_percent,
             mark_max_width_percent: blank.mark_max_width_percent,
             mark_max_height_percent: blank.mark_max_height_percent,
+            pale_enabled: blank.pale_enabled,
+            pale_threshold: blank.pale_threshold,
+            pale_dark_percent: blank.pale_dark_percent,
+            pale_pages_percent: blank.pale_pages_percent,
             title_enabled: title.enabled,
             warning_from: title.warning_similarity[0],
             warning_to: title.warning_similarity[1],
@@ -156,6 +165,10 @@ impl From<CheckerSettings> for shared::CheckerSettings
                 margin_percent: value.margin_percent,
                 mark_max_width_percent: value.mark_max_width_percent,
                 mark_max_height_percent: value.mark_max_height_percent,
+                pale_enabled: value.pale_enabled,
+                pale_threshold: value.pale_threshold,
+                pale_dark_percent: value.pale_dark_percent,
+                pale_pages_percent: value.pale_pages_percent,
             },
             title: shared::TitleSettings
             {
@@ -313,6 +326,8 @@ pub struct CheckResult
     pub pages: Vec<u32>,
     /// страницы, которые не удалось скачать или прочитать
     pub error_pages: Vec<u32>,
+    /// бледные страницы: плохое качество скана
+    pub pale_pages: Vec<u32>,
     pub title_similarity: Option<f32>,
     pub differences: Vec<TitleDifference>,
     /// второе мнение модели по изображению страницы: совпадает ли наименование (`None` - не спрашивали)
@@ -335,9 +350,14 @@ impl From<shared::CheckResult> for CheckResult
         let mut model_matches = None;
         let mut model_differences = Vec::new();
         let mut model_error = None;
+        let mut pale_pages = Vec::new();
         let (pages, error_pages, title_similarity, differences) = match value.details
         {
-            Some(shared::CheckDetails::BlankPages { blank_pages, error_pages, .. }) => (blank_pages, error_pages, None, Vec::new()),
+            Some(shared::CheckDetails::BlankPages { blank_pages, error_pages, pale_pages: pale, .. }) =>
+            {
+                pale_pages = pale;
+                (blank_pages, error_pages, None, Vec::new())
+            }
             Some(shared::CheckDetails::Title { title_similarity, differences, model, model_error: error }) =>
             {
                 // в результатах до появления model_error причина есть только в тексте сообщения
@@ -369,6 +389,7 @@ impl From<shared::CheckResult> for CheckResult
             message: value.message,
             pages,
             error_pages,
+            pale_pages,
             title_similarity,
             differences,
             model_matches,

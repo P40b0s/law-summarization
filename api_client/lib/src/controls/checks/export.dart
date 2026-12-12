@@ -33,7 +33,8 @@ String exportProblems(Iterable<DocumentChecks> documents)
 ///Текст ошибки для человека. Наименование - где именно отличие, без процента совпадения: отличия модели (она читала
 ///изображение) если она ответила «не совпадает», иначе отличия сравнения с распознанным текстом (отличие в скобках),
 ///отличий нет - на странице другое наименование. Остальное - сообщение проверки с ее названием, если оно не начинается
-///с него («Пустые страницы: 3, 5» - как есть, «Не удалось проверить страницы …» - «Пустые страницы: Не удалось …»)
+///с него («Пустые страницы: 3, 5» - как есть, «Не удалось проверить страницы …» - «Пустые страницы: Не удалось …»),
+///только бледный скан - как есть («Плохое качество скана, бледные страницы: 1, 2»)
 String _error(CheckResult result)
 {
   final label = checkLabel(result.check);
@@ -47,7 +48,9 @@ String _error(CheckResult result)
     return '$label: ${differences.map((d) => 'в карточке «${d.card}», на странице «${d.page}»').join('; ')}';
   }
   final text = result.message ?? _place(result) ?? checkStatusLabel(result.status);
-  return text.toLowerCase().startsWith(label.toLowerCase()) ? text : '$label: $text';
+  //пустых нет, только бледный скан: «Пустые страницы: Плохое качество скана» запутало бы
+  final paleOnly = result.check == CheckKind.blankPages && result.pages.isEmpty && result.palePages.isNotEmpty;
+  return paleOnly || text.toLowerCase().startsWith(label.toLowerCase()) ? text : '$label: $text';
 }
 
 ///переносы и повторные пробелы `complexName` (реквизиты и наименование на разных строках) - в один пробел
@@ -59,6 +62,7 @@ String? _place(CheckResult result)
     for (final d in result.differences) 'в карточке «${d.card}», на странице «${d.page}»',
     if (result.check == CheckKind.blankPages && result.pages.isNotEmpty) 'страницы ${result.pages.join(', ')}',
     if (result.errorPages.isNotEmpty) 'не прочитаны страницы ${result.errorPages.join(', ')}',
+    if (result.palePages.isNotEmpty) 'бледные страницы ${result.palePages.join(', ')}',
   ];
   return parts.isEmpty ? null : parts.join('; ');
 }

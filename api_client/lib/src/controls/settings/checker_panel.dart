@@ -23,6 +23,10 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
   final _margin = TextEditingController();
   final _markWidth = TextEditingController();
   final _markHeight = TextEditingController();
+  final _paleThreshold = TextEditingController();
+  final _paleDark = TextEditingController();
+  final _palePages = TextEditingController();
+  bool _paleEnabled = true;
   final _warningFrom = TextEditingController();
   final _warningTo = TextEditingController();
   final _preamble = TextEditingController();
@@ -70,6 +74,10 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       _margin.text = '${s.marginPercent}';
       _markWidth.text = _number(s.markMaxWidthPercent);
       _markHeight.text = _number(s.markMaxHeightPercent);
+      _paleEnabled = s.paleEnabled;
+      _paleThreshold.text = '${s.paleThreshold}';
+      _paleDark.text = _number(s.paleDarkPercent);
+      _palePages.text = _number(s.palePagesPercent);
       _warningFrom.text = _number(s.warningFrom * 100);
       _warningTo.text = _number(s.warningTo * 100);
       _titleEnabled = s.titleEnabled;
@@ -113,6 +121,10 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       marginPercent: int.parse(_margin.text.trim()),
       markMaxWidthPercent: _parse(_markWidth.text)!,
       markMaxHeightPercent: _parse(_markHeight.text)!,
+      paleEnabled: _paleEnabled,
+      paleThreshold: int.parse(_paleThreshold.text.trim()),
+      paleDarkPercent: _parse(_paleDark.text)!,
+      palePagesPercent: _parse(_palePages.text)!,
       titleEnabled: _titleEnabled,
       warningFrom: _parse(_warningFrom.text)! / 100,
       warningTo: _parse(_warningTo.text)! / 100,
@@ -139,7 +151,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
     {
       sub.cancel();
     }
-    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _warningFrom, _warningTo,
+    for (final c in [_maxPdfMb, _inkThreshold, _minInkRatio, _margin, _markWidth, _markHeight, _paleThreshold, _paleDark, _palePages, _warningFrom, _warningTo,
       _preamble, _operative, _stampMinWidth, _stampMinHeight, _stampMaxWidth, _stampMaxHeight, _stampEdge, _stampSideFill,
       _stampMinSides, _stampGap, _speck])
     {
@@ -169,6 +181,14 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
     if (error != null) return error;
     final from = _parse(_warningFrom.text);
     return from != null && _parse(text!)! < from ? 'не меньше нижней границы' : null;
+  }
+
+  String? _paleThresholdValidator(String? text)
+  {
+    final error = _int(1, 255)(text);
+    if (error != null) return error;
+    final ink = int.tryParse(_inkThreshold.text.trim());
+    return ink != null && int.parse(text!.trim()) > ink ? 'не больше порога чернил' : null;
   }
 
   ///размер рамки: минимум не больше максимума (как на сервере)
@@ -244,6 +264,19 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
             Expanded(child: _field(_markHeight, 'Отметка: высота', '', _double(0, 100), suffix: '%')),
           ],
         ),
+        const SettingsSection('Плохое качество скана'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Предупреждать о бледном скане'),
+          subtitle: const Text('Текст серый, почти без темных пикселей: распознавание и поиск пустых страниц на таких ненадежны'),
+          value: _paleEnabled,
+          onChanged: _saving ? null : (v) => setState(() => _paleEnabled = v),
+        ),
+        _pair(
+          _field(_paleThreshold, 'Порог темного', 'Пиксель темнее (0-255) - настоящий текст, не серый. Не больше порога чернил', _paleThresholdValidator),
+          _field(_paleDark, 'Темного среди текста меньше', 'Страница бледная. Бледный скан 0-10%, таблицы тонким шрифтом 15-25%, обычный текст 60-90%', _double(0, 100), suffix: '%'),
+        ),
+        _field(_palePages, 'Бледных страниц не меньше', 'Документ плохого качества: отдельные бледные страницы в большом документе не считаются', _double(0, 100), suffix: '%'),
         const SettingsSection('Наименование'),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,

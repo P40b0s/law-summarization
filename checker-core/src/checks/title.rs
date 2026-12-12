@@ -133,8 +133,8 @@ pub async fn run<T: PageModel>(model: &T, card: &PublicationDocumentCard, pdf: &
             let on_page = (d.text.0 + found.start, d.text.1 + found.start);
             TitleDifference
             {
-                card: expected.fragment(title, d.pattern),
-                page: page.fragment(&raw_page, on_page),
+                card: expected.fragment(title, d.pattern, (0, expected.chars.len())),
+                page: page.fragment(&raw_page, on_page, (found.start, found.end)),
                 card_span: card_span(&card.complex_name, title, expected.span(title, d.pattern)),
                 page_rects: rects.as_ref().map(|r| r.rects(on_page)).unwrap_or_default(),
             }
@@ -552,21 +552,25 @@ impl Normalized
         if range.0 < range.1 { (byte(range.0), byte_end(range.1 - 1)) } else { (byte(range.0), byte(range.0)) }
     }
 
-    fn fragment(&self, raw: &str, range: (usize, usize)) -> String
+    /// `bounds` - найденный фрагмент (в символах `chars`): контекст за его края не выходит, иначе у отличия
+    /// в первом символе наименования в контекст попадают дата и номер над ним
+    fn fragment(&self, raw: &str, range: (usize, usize), bounds: (usize, usize)) -> String
     {
         let byte = |i: usize| if i < self.offsets.len() { self.offsets[i] } else { raw.len() };
         // конец символа i в исходном тексте
         let byte_end = |i: usize| raw[self.offsets[i]..].chars().next().map_or(raw.len(), |c| self.offsets[i] + c.len_utf8());
-        let context_start = byte(range.0.saturating_sub(DIFF_CONTEXT));
-        let context_end = match (range.1 + DIFF_CONTEXT).min(self.chars.len())
+        let bounds_end = bounds.1.min(self.chars.len());
+        let (lower, upper) = (byte(bounds.0), if bounds_end == 0 { 0 } else { byte_end(bounds_end - 1) });
+        let context_start = byte(range.0.saturating_sub(DIFF_CONTEXT).max(bounds.0));
+        let context_end = match (range.1 + DIFF_CONTEXT).min(bounds_end)
         {
             0 => 0,
             end => byte_end(end - 1),
         };
-        // контекст расширяется до границ слов
-        let context_start = raw[..context_start].rfind(char::is_whitespace)
-            .map_or(0, |i| i + raw[i..].chars().next().map_or(1, char::len_utf8));
-        let context_end = raw[context_end..].find(char::is_whitespace).map_or(raw.len(), |i| context_end + i);
+        // контекст расширяется до границ слов, но не за найденный фрагмент
+        let context_start = raw[lower..context_start].rfind(char::is_whitespace)
+            .map_or(lower, |i| lower + i + raw[lower + i..].chars().next().map_or(1, char::len_utf8));
+        let context_end = raw[context_end..upper.max(context_end)].find(char::is_whitespace).map_or(upper.max(context_end), |i| context_end + i);
         let (diff_start, diff_end) = self.span(raw, range);
         let mut out = String::with_capacity(context_end.saturating_sub(context_start) + 2);
         push_collapsed(&mut out, &raw[context_start..diff_start]);
@@ -1050,7 +1054,7 @@ mod tests
         let raw = "статью 20! Закона";
         let page = Normalized::new(raw);
         let at = page.chars.iter().position(|&c| c == SUPERSCRIPT).unwrap();
-        assert_eq!(page.fragment(raw, (at, at + 1)), "статью 20[!] Закона");
+        assert_eq!(page.fragment(raw, (at, at + 1), (0, page.chars.len())), "статью 20[!] Закона");
     }
 
     #[test]
@@ -1062,7 +1066,7 @@ mod tests
         let found = find(&expected.chars, &page.chars, 0.75);
         let diffs = differences(&expected.chars, &page.chars[found.start..found.end]);
         let shown: Vec<_> = diffs.iter()
-            .map(|d| (expected.fragment(title, d.pattern), page.fragment(raw, (d.text.0 + found.start, d.text.1 + found.start))))
+            .map(|d| (expected.fragment(title, d.pattern, (0, expected.chars.len())), page.fragment(raw, (d.text.0 + found.start, d.text.1 + found.start), (found.start, found.end))))
             .collect();
         assert_eq!(shown, [
             ("внесении измене[н]ий в некоторые".to_owned(), "внесении измене[и]ий в некоторые".to_owned()),
@@ -1517,6 +1521,19 @@ mod tests
             let outcome = run(&texts, &card, &pdf(), &cfg, false).await;
             println!("{} {:?} {:?} {:?}\n  {}", card.eo_number, outcome.status, outcome.message, outcome.details, card.complex_name.lines().next().unwrap_or(""));
         }
+    }
+
+    /// Отличие в первом символе наименования: дата и номер над ним в контекст не попадают
+    #[test]
+    fn context_stays_within_found_title()
+    {
+        let title = "О распределении бюджетам муниципальных образований субсидии";
+        let raw = "ПОСТАНОВЛЕНИЕ\n06.03.2026 № 120\n6 распределении бюджетам\nмуниципальных образований субсидии\nВ соответствии";
+        let (expected, page) = (Normalized::new(title), Normalized::new(raw));
+        let found = find(&expected.chars, &page.chars, 0.75);
+        let diffs = differences(&expected.chars, &page.chars[found.start..found.end]);
+        let shown = page.fragment(raw, (diffs[0].text.0 + found.start, diffs[0].text.1 + found.start), (found.start, found.end));
+        assert_eq!(shown, "[6] распределении");
     }
 
     /// Испорченное распознаванием наименование вверху, а ниже его почти дословно повторяют пункт 1 и ссылка

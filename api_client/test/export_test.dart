@@ -4,7 +4,7 @@ import 'package:api_client/src/controls/checks/check_style.dart';
 import 'package:api_client/src/providers/checks_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-CheckResult result(CheckKind check, CheckStatus status, {String? message, List<int> pages = const [], List<TitleDifference> differences = const [],
+CheckResult result(CheckKind check, CheckStatus status, {String? message, List<int> pages = const [], List<int> palePages = const [], List<TitleDifference> differences = const [],
     String eoNumber = '0001202612010024', String complexName = 'Постановление Правительства Российской Федерации от 30.11.2026 № 1648\n "Об утверждении Правил"'}) =>
   CheckResult(
     eoNumber: eoNumber,
@@ -16,6 +16,7 @@ CheckResult result(CheckKind check, CheckStatus status, {String? message, List<i
     message: message,
     pages: pages,
     errorPages: const [],
+    palePages: palePages,
     differences: differences,
     modelDifferences: const [],
   );
@@ -55,5 +56,14 @@ void main()
     final error = result(CheckKind.title, CheckStatus.error, message: 'Не удалось распознать первую страницу: таймаут');
     expect(exportProblems([DocumentChecks(error)]), endsWith('Ошибка: Наименование: Не удалось распознать первую страницу: таймаут'));
     expect(exportProblems([DocumentChecks(result(CheckKind.title, CheckStatus.passed))]), '');
+  });
+
+  test('бледный скан без пустых страниц - без «Пустые страницы:»', ()
+  {
+    final pale = result(CheckKind.blankPages, CheckStatus.warning, message: 'Плохое качество скана, бледные страницы: 1, 2', palePages: const [1, 2]);
+    expect(exportProblems([DocumentChecks(pale)]), endsWith('Ошибка: Плохое качество скана, бледные страницы: 1, 2'));
+    final both = result(CheckKind.blankPages, CheckStatus.failed, message: 'Пустые страницы: 3. Плохое качество скана, бледные страницы: 1, 2',
+      pages: const [3], palePages: const [1, 2]);
+    expect(exportProblems([DocumentChecks(both)]), endsWith('Ошибка: Пустые страницы: 3. Плохое качество скана, бледные страницы: 1, 2'));
   });
 }

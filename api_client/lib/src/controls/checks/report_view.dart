@@ -299,7 +299,7 @@ class _ResultRow extends StatelessWidget
                       highlightDifference(d.page, base, highlight),
                     ])),
                   ),
-                if (isProblem(result.status) && (result.pages.isNotEmpty || result.errorPages.isNotEmpty))
+                if (isProblem(result.status) && (result.pages.isNotEmpty || result.errorPages.isNotEmpty || result.palePages.isNotEmpty))
                   Wrap(
                     spacing: 4,
                     runSpacing: 4,
@@ -309,6 +309,15 @@ class _ResultRow extends StatelessWidget
                           avatar: const Icon(Icons.description_outlined, size: 16),
                           label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
                           onPressed: () => service.openPage(doc, page),
+                        ),
+                      for (final page in result.palePages)
+                        Tooltip(
+                          message: 'Бледная страница: плохое качество скана',
+                          child: ActionChip(
+                            avatar: const Icon(Icons.contrast, size: 16, color: Colors.orange),
+                            label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
+                            onPressed: () => service.openPage(doc, page),
+                          ),
                         ),
                       for (final page in result.errorPages)
                         Tooltip(

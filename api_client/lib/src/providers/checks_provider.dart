@@ -47,6 +47,7 @@ class DocumentChecks
       if (!isProblem(r.status)) continue;
       if (r.pages.isNotEmpty) return r.pages.first;
       if (r.errorPages.isNotEmpty) return r.errorPages.first;
+      if (r.palePages.isNotEmpty) return r.palePages.first;
     }
     return 1;
   }
