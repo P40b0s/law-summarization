@@ -181,6 +181,11 @@ impl ApiClient
         self.post_json(routes::CHECKS_REPORT, req).await
     }
 
+    pub async fn check_stats(&self, req: &shared::CheckStatsRequest) -> Result<shared::CheckStatsResponse>
+    {
+        self.post_json(routes::CHECKS_STATS, req).await
+    }
+
     /// Отмена проверки, ответ без тела; итоговый статус приходит событием SSE
     pub async fn cancel_check(&self, req: &shared::CancelCheckRequest) -> Result<()>
     {

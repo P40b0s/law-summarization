@@ -1,6 +1,7 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
 import 'package:api_client/src/controls/checks/period_dialog.dart';
+import 'package:api_client/src/controls/checks/stats_dialog.dart';
 import 'package:api_client/src/controls/checks/report_view.dart';
 import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
@@ -108,6 +109,11 @@ class ReportsPanel extends StatelessWidget
                   icon: const Icon(Icons.play_arrow),
                   label: const Text('Проверить период'),
                   onPressed: () => _run(context),
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.bar_chart),
+                  label: const Text('Статистика'),
+                  onPressed: () => showCheckStatsDialog(context, service),
                 ),
                 TextButton.icon(
                   icon: const Icon(Icons.account_balance),

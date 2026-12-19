@@ -52,6 +52,71 @@ pub struct CheckReportResponse
     pub results: Vec<CheckResult>,
 }
 
+/// Статистика проверок за период (даты как у [`RunChecksRequest`]), ответ [`CheckStatsResponse`]
+#[derive(Deserialize, DartSignal)]
+pub struct CheckStatsRequest
+{
+    pub from: String,
+    pub to: String,
+}
+impl TryFrom<CheckStatsRequest> for shared::CheckStatsRequest
+{
+    type Error = anyhow::Error;
+    fn try_from(value: CheckStatsRequest) -> Result<Self, Self::Error>
+    {
+        Ok(Self { from: parse_date(&value.from)?, to: parse_date(&value.to)? })
+    }
+}
+
+#[derive(Serialize, RustSignal)]
+pub struct CheckStatsResponse
+{
+    /// по органу и виду документа, по убыванию доли ошибочных
+    pub rows: Vec<CheckStatsRow>,
+}
+
+/// Документы органа одного вида за период (`shared::CheckStatsRow`)
+#[derive(Serialize, SignalPiece)]
+pub struct CheckStatsRow
+{
+    pub signatory_id: String,
+    pub signatory_name: String,
+    pub document_type_id: String,
+    pub document_type_name: String,
+    pub documents: u32,
+    /// ошибочные: `failed`/`warning`, не сверенные
+    pub problems: u32,
+    /// не проверены (только `error`), в процент не входят
+    pub unchecked: u32,
+    pub kinds: Vec<CheckKindCount>,
+}
+
+#[derive(Serialize, SignalPiece)]
+pub struct CheckKindCount
+{
+    pub check: CheckKind,
+    pub problems: u32,
+}
+
+impl From<shared::CheckStatsResponse> for CheckStatsResponse
+{
+    fn from(value: shared::CheckStatsResponse) -> Self
+    {
+        let rows = value.rows.into_iter().map(|r| CheckStatsRow
+        {
+            signatory_id: r.signatory_id,
+            signatory_name: r.signatory_name,
+            document_type_id: r.document_type_id,
+            document_type_name: r.document_type_name,
+            documents: r.documents,
+            problems: r.problems,
+            unchecked: r.unchecked,
+            kinds: r.kinds.into_iter().map(|k| CheckKindCount { check: k.check.into(), problems: k.problems }).collect(),
+        }).collect();
+        Self { rows }
+    }
+}
+
 /// Отмена проверки, итоговый статус приходит [`CheckReportUpdated`]
 #[derive(Deserialize, DartSignal)]
 pub struct CancelCheckRequest

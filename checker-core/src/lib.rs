@@ -433,6 +433,13 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         Ok(self.store.report(id).await?.map(|(report, results)| CheckReportResponse { report, results }))
     }
 
+    /// Статистика проверок за период `from..=to` (дата публикации) по органам и видам документов, наименования
+    /// не заполнены. Документ считается один раз, по последней проверке
+    pub async fn stats(&self, from: NaiveDate, to: NaiveDate) -> anyhow::Result<shared::CheckStatsResponse>
+    {
+        Ok(shared::CheckStatsResponse { rows: self.store.stats(from, to).await? })
+    }
+
     async fn enqueue(&self, from: NaiveDate, to: NaiveDate, trigger: ReportTrigger) -> anyhow::Result<i64>
     {
         let report = self.store.create_report(from, to, trigger).await?;

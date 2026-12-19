@@ -297,6 +297,46 @@ pub struct CheckReportResponse
     pub results: Vec<CheckResult>,
 }
 
+/// Статистика проверок за период `from`..=`to` по дате публикации документа. Документ считается один раз, по
+/// последней проверке, сколько бы отчетов его ни содержали
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CheckStatsRequest
+{
+    pub from: Date,
+    pub to: Date,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CheckStatsResponse
+{
+    /// по органу и виду документа, по убыванию доли ошибочных
+    pub rows: Vec<CheckStatsRow>,
+}
+
+/// Документы органа одного вида за период. Ошибочный - хотя бы одна проверка `failed` или `warning` и документ не
+/// отмечен «сверено». Не проверен - ошибок нет, но хотя бы одна проверка `error` (нет PDF и т.п.): в процент не входит
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct CheckStatsRow
+{
+    pub signatory_id: String,
+    /// пусто - нет в справочнике портала
+    pub signatory_name: String,
+    pub document_type_id: String,
+    pub document_type_name: String,
+    pub documents: u32,
+    pub problems: u32,
+    pub unchecked: u32,
+    /// ошибочных документов по видам проверок (документ с ошибками двух проверок - в обеих)
+    pub kinds: Vec<CheckKindCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct CheckKindCount
+{
+    pub check: CheckKind,
+    pub problems: u32,
+}
+
 /// Подбираемые параметры проверок (`[checker]`): меняются через API без перезапуска и сохраняются в config.toml
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct CheckerSettings

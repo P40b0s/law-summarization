@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use publication_core::PublicationDocumentCard;
-use shared::{CheckReportInfo, CheckResult, CheckStatus, ReportStatus, ReportTrigger};
+use shared::{CheckKind, CheckKindCount, CheckReportInfo, CheckResult, CheckStatsRow, CheckStatus, ReportStatus, ReportTrigger};
 use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow}};
 use utilites::Date;
 
@@ -48,6 +48,16 @@ CREATE TABLE IF NOT EXISTS verified_documents (
     eo_number TEXT PRIMARY KEY,
     verified_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS check_stats (
+    eo_number TEXT PRIMARY KEY,
+    publish_date TEXT NOT NULL,
+    signatory_id TEXT NOT NULL,
+    document_type_id TEXT NOT NULL,
+    problem_kinds TEXT NOT NULL,
+    error INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS check_stats_publish_date ON check_stats(publish_date);
 COMMIT;";
 
 /// колонки отчета, через macro чтобы SQL оставался статической строкой. `verified` - проблемные документы
@@ -280,6 +290,21 @@ impl ReportStore
         report_from_row(&row)
     }
 
+    /// Статистика за период `from..=to` (дата публикации) по органам и видам документов (без наименований).
+    /// Сверенный документ определяется при запросе: снятие отметки возвращает его в ошибочные
+    pub async fn stats(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<CheckStatsRow>>
+    {
+        let groups: Vec<(String, String, String, bool, bool, i64)> = sqlx::query_as("SELECT s.signatory_id, s.document_type_id, s.problem_kinds, \
+            s.error, v.eo_number IS NOT NULL, COUNT(*) FROM check_stats s LEFT JOIN verified_documents v ON v.eo_number = s.eo_number \
+            WHERE s.publish_date BETWEEN ? AND ? GROUP BY 1, 2, 3, 4, 5")
+            .bind(from.to_string())
+            .bind(to.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .context("Не удалось прочитать статистику проверок")?;
+        Ok(stats_rows(groups.into_iter().map(|(s, t, k, e, v, n)| (s, t, k, e, v, u32::try_from(n).unwrap_or(u32::MAX)))))
+    }
+
     /// Есть ли документ в результатах отчета
     pub async fn has_document(&self, id: i64, eo_number: &str) -> Result<bool>
     {
@@ -505,8 +530,32 @@ async fn migrate(pool: &SqlitePool) -> Result<()>
     Ok(())
 }
 
+/// Результаты документа в отчет и в статистику. Статистика - строка на документ (`eo_number` - ключ): повторная
+/// проверка, ручной и ночной отчеты с тем же документом перезаписывают ее последним результатом, а не добавляют.
+/// Не удаляется вместе с отчетами
 async fn insert_results(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: i64, card: &PublicationDocumentCard, outcomes: &[Outcome]) -> Result<()>
 {
+    // виды проверок с `failed`/`warning` через запятую с краев (`,title,pages,`): сверка вида - `instr`, без JSON
+    let mut problem_kinds = String::from(",");
+    for outcome in outcomes.iter().filter(|o| matches!(o.status, CheckStatus::Failed | CheckStatus::Warning))
+    {
+        problem_kinds.push_str(outcome.check.as_str());
+        problem_kinds.push(',');
+    }
+    let error = outcomes.iter().any(|o| o.status == CheckStatus::Error);
+    sqlx::query("INSERT INTO check_stats (eo_number, publish_date, signatory_id, document_type_id, problem_kinds, error, checked_at) \
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(eo_number) DO UPDATE SET publish_date = excluded.publish_date, \
+        signatory_id = excluded.signatory_id, document_type_id = excluded.document_type_id, problem_kinds = excluded.problem_kinds, \
+        error = excluded.error, checked_at = excluded.checked_at")
+        .bind(&card.eo_number)
+        .bind(card.publish_date_short.as_naive_datetime().date().to_string())
+        .bind(&card.signatory_authority_id)
+        .bind(&card.document_type_id)
+        .bind(&problem_kinds)
+        .bind(error)
+        .bind(Local::now().timestamp())
+        .execute(&mut **tx)
+        .await?;
     for outcome in outcomes
     {
         let details = outcome.details.as_ref().map(serde_json::to_string).transpose()?;
@@ -573,6 +622,48 @@ fn text_to_date(text: &str) -> Result<Date>
 {
     let date: NaiveDate = text.parse().with_context(|| format!("Некорректная дата в отчете: {}", text))?;
     Ok(naive_to_date(date))
+}
+
+/// Строки статистики из групп (орган, вид, виды проверок с ошибками, есть `error`, сверено, документов),
+/// по убыванию доли ошибочных среди проверенных, затем числа ошибочных. Наименования не заполняются
+fn stats_rows(groups: impl IntoIterator<Item = (String, String, String, bool, bool, u32)>) -> Vec<CheckStatsRow>
+{
+    let mut rows: Vec<CheckStatsRow> = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    for (signatory_id, document_type_id, problem_kinds, error, verified, count) in groups
+    {
+        let at = *index.entry((signatory_id.clone(), document_type_id.clone())).or_insert_with(||
+        {
+            rows.push(CheckStatsRow { signatory_id, signatory_name: String::new(), document_type_id, document_type_name: String::new(),
+                documents: 0, problems: 0, unchecked: 0, kinds: Vec::new() });
+            rows.len() - 1
+        });
+        let row = &mut rows[at];
+        row.documents += count;
+        // сверенный оператором - не ошибка и проверен
+        if verified
+        {
+            continue;
+        }
+        let kinds: Vec<CheckKind> = problem_kinds.split(',').filter_map(|k| k.parse().ok()).collect();
+        if kinds.is_empty()
+        {
+            row.unchecked += if error { count } else { 0 };
+            continue;
+        }
+        row.problems += count;
+        for check in kinds
+        {
+            match row.kinds.iter_mut().find(|k| k.check == check)
+            {
+                Some(k) => k.problems += count,
+                None => row.kinds.push(CheckKindCount { check, problems: count }),
+            }
+        }
+    }
+    let share = |r: &CheckStatsRow| f64::from(r.problems) / f64::from((r.documents - r.unchecked).max(1));
+    rows.sort_by(|a, b| share(b).total_cmp(&share(a)).then(b.problems.cmp(&a.problems)).then(b.documents.cmp(&a.documents)));
+    rows
 }
 
 pub fn naive_to_date(date: NaiveDate) -> Date
@@ -723,6 +814,53 @@ mod tests
         // отмененный тоже продолжается
         store.cancel_queued(id).await.unwrap();
         assert!(store.resume(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn stats_count_document_once()
+    {
+        let store = store().await;
+        let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let failed = |kind| Outcome::new(kind, CheckStatus::Failed, None, None);
+        let passed = |kind| Outcome::new(kind, CheckStatus::Passed, None, None);
+        let first = store.create_report(day, day, ReportTrigger::Schedule).await.unwrap().id;
+        let second = store.create_report(day, day, ReportTrigger::Manual).await.unwrap().id;
+        // документ 1 в двух отчетах: в статистике один раз, по последней проверке
+        store.save_results(first, &card("1"), &[failed(CheckKind::Title), passed(CheckKind::Pages)]).await.unwrap();
+        store.save_results(second, &card("1"), &[failed(CheckKind::BlankPages), failed(CheckKind::Pages)]).await.unwrap();
+        store.save_results(first, &card("2"), &[passed(CheckKind::Title)]).await.unwrap();
+        store.save_results(first, &card("3"), &[Outcome::new(CheckKind::Title, CheckStatus::Error, None, None)]).await.unwrap();
+        let mut other = card("4");
+        other.document_type_id = "t2".to_owned();
+        store.save_results(first, &other, &[Outcome::new(CheckKind::Title, CheckStatus::Warning, None, None)]).await.unwrap();
+
+        let nov = |from, to| (NaiveDate::from_ymd_opt(2026, 11, from).unwrap(), NaiveDate::from_ymd_opt(2026, 11, to).unwrap());
+        let (from, to) = nov(1, 30);
+        let rows = store.stats(from, to).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        // вид t2: 1 из 1 - выше, чем t: 1 из 2 проверенных (документ 3 не проверен)
+        assert_eq!((rows[0].document_type_id.as_str(), rows[0].documents, rows[0].problems), ("t2", 1, 1));
+        let row = &rows[1];
+        assert_eq!((row.signatory_id.as_str(), row.documents, row.problems, row.unchecked), ("s", 3, 1, 1));
+        let mut kinds: Vec<_> = row.kinds.iter().map(|k| (k.check, k.problems)).collect();
+        kinds.sort_by_key(|(k, _)| k.as_str());
+        assert_eq!(kinds, [(CheckKind::BlankPages, 1), (CheckKind::Pages, 1)], "по последней проверке, без title из первой");
+
+        // повторная проверка исправленного документа - уже не ошибочный
+        store.replace_results(second, &card("1"), &[passed(CheckKind::BlankPages)]).await.unwrap();
+        assert_eq!(store.stats(from, to).await.unwrap()[1].problems, 0);
+        // сверенный - не ошибочный, снятие отметки возвращает
+        store.set_verified("4", true).await.unwrap();
+        assert_eq!(store.stats(from, to).await.unwrap().iter().map(|r| r.problems).sum::<u32>(), 0);
+        store.set_verified("4", false).await.unwrap();
+        assert_eq!(store.stats(from, to).await.unwrap().iter().map(|r| r.problems).sum::<u32>(), 1);
+        // удаление отчетов статистику не трогает; границы периода включаются, вне периода - пусто
+        store.delete_report(first).await.unwrap();
+        assert_eq!(store.stats(from, to).await.unwrap().iter().map(|r| r.documents).sum::<u32>(), 4);
+        let (day, _) = nov(20, 20);
+        assert_eq!(store.stats(day, day).await.unwrap().iter().map(|r| r.documents).sum::<u32>(), 4);
+        let (from, to) = nov(21, 30);
+        assert!(store.stats(from, to).await.unwrap().is_empty());
     }
 
     #[tokio::test]

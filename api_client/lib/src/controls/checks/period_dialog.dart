@@ -5,13 +5,14 @@ import 'package:table_calendar/table_calendar.dart';
 
 ///Период ручной проверки в одном календаре: первый клик - начало, второй - конец (один клик - один день).
 ///Месяц и год выбираются списками в заголовке, кнопка «Проверить» внизу. Длину периода проверяет сервер
-///(checker.max_period_days)
+///(checker.max_period_days). [action] и [actionIcon] - кнопка подтверждения (для статистики - «Показать»)
 Future<DateTimeRange?> showCheckPeriodDialog(BuildContext context, {required DateTime firstDate, required DateTime lastDate,
-  required DateTimeRange initial}) async
+  required DateTimeRange initial, String action = 'Проверить', IconData actionIcon = Icons.play_arrow}) async
 {
   await initializeDateFormatting('ru_RU');
   if (!context.mounted) return null;
-  return showDialog<DateTimeRange>(context: context, builder: (_) => _PeriodDialog(firstDate: firstDate, lastDate: lastDate, initial: initial));
+  return showDialog<DateTimeRange>(context: context, builder: (_) => _PeriodDialog(firstDate: firstDate, lastDate: lastDate, initial: initial,
+    action: action, actionIcon: actionIcon));
 }
 
 const _locale = 'ru_RU';
@@ -24,7 +25,9 @@ class _PeriodDialog extends StatefulWidget
   final DateTime firstDate;
   final DateTime lastDate;
   final DateTimeRange initial;
-  const _PeriodDialog({required this.firstDate, required this.lastDate, required this.initial});
+  final String action;
+  final IconData actionIcon;
+  const _PeriodDialog({required this.firstDate, required this.lastDate, required this.initial, required this.action, required this.actionIcon});
   @override
   State<_PeriodDialog> createState() => _PeriodDialogState();
 }
@@ -153,8 +156,8 @@ class _PeriodDialogState extends State<_PeriodDialog>
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена', style: TextStyle(fontSize: 17))),
         FilledButton.icon(
-          icon: const Icon(Icons.play_arrow),
-          label: const Text('Проверить', style: TextStyle(fontSize: 17)),
+          icon: Icon(widget.actionIcon),
+          label: Text(widget.action, style: const TextStyle(fontSize: 17)),
           //table_calendar отдает даты в UTC, в клиенте периоды в местных датах
           onPressed: start == null || end == null ? null : () => Navigator.pop(context, DateTimeRange(start: _local(start), end: _local(end))),
         ),

@@ -39,6 +39,8 @@ pub mod routes
     /// 400 - отчет не прерван и не отменен
     pub const CHECKS_RESUME: &str = v1!("/checks/resume");
     /// GET -> [`CheckerSettings`](super::CheckerSettings), подбираемые параметры проверок
+    /// статистика ошибочных документов за период по органам и видам документов
+    pub const CHECKS_STATS: &str = v1!("/checks/stats");
     pub const CHECKS_SETTINGS: &str = v1!("/checks/settings");
     /// POST [`CheckerSettings`](super::CheckerSettings) -> [`CheckerSettings`](super::CheckerSettings),
     /// применяются без перезапуска и сохраняются в config.toml; 400 - неверные значения

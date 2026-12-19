@@ -2,7 +2,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use axum::{Json, Router, body::Body, extract::{ConnectInfo, State}, http::{StatusCode, header}, response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}}, routing::{get, post}};
 use futures::Stream;
 use checker_core::{Cancel, Delete, Resume, CheckerEvent, Recheck};
-use shared::{routes, PromptsResponse, PromptsSettings, CalendarRequest, CancelCheckRequest, CheckerSettings, DocumentTypesRequest, NamedItem, SignatoriesSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, VerifyDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
+use shared::{routes, CheckStatsRequest, CheckStatsResponse, PromptsResponse, PromptsSettings, CalendarRequest, CancelCheckRequest, CheckerSettings, DocumentTypesRequest, NamedItem, SignatoriesSettings, CheckReportRequest, DeleteCheckReportRequest, ResumeCheckRequest, CheckReportsResponse, RecheckDocumentRequest, VerifyDocumentRequest, DocumentPublicationDateRequest, DocumentPublicationDateResponse, PageRequest, RunChecksRequest, RunChecksResponse, SseMessage, SseMessageType, UpdateDocumentRequest};
 use tokio_stream::StreamExt;
 use utilites::Date;
 use crate::{error::AppError, settings::SignatoriesTarget, state::AppState};
@@ -31,6 +31,7 @@ pub fn app_router(app_state: Arc<AppState>) -> Router
         .route(routes::DIRECTORY_DOCUMENT_TYPES, post(get_directory_document_types))
         .route(routes::SETTINGS_PROMPTS, get(get_prompts))
         .route(routes::SETTINGS_PROMPTS_SAVE, post(save_prompts))
+        .route(routes::CHECKS_STATS, post(get_check_stats))
         .route(routes::CHECKS_SETTINGS, get(get_checker_settings))
         .route(routes::CHECKS_SETTINGS_SAVE, post(save_checker_settings))
         .with_state(app_state)
@@ -122,6 +123,41 @@ pub async fn get_check_report(
     let report = app_state.checker_service.report(req.id).await?
         .ok_or_else(|| AppError::NotFound(format!("отчет проверки {}", req.id)))?;
     Ok((StatusCode::OK, Json(report)).into_response())
+}
+
+/// Статистика проверок за период по органам и видам документов, наименования - из справочников портала
+/// (кэш на сутки; справочник недоступен - наименования пустые, клиент показывает id)
+pub async fn get_check_stats(
+    State(app_state): State<Arc<AppState>>,
+    Json(req): Json<CheckStatsRequest>)
+-> Result<Json<CheckStatsResponse>, AppError>
+{
+    let (from, to) = (req.from.as_naive_datetime().date(), req.to.as_naive_datetime().date());
+    if from > to
+    {
+        return Err(AppError::BadRequest(format!("Начало периода {} позже конца {}", from, to)));
+    }
+    let mut stats = app_state.checker_service.stats(from, to).await?;
+    if stats.rows.is_empty()
+    {
+        return Ok(Json(stats));
+    }
+    let publication = &app_state.publication_service;
+    let (authorities, types) = tokio::join!(publication.signatory_authorities(), publication.all_document_types());
+    let authorities = authorities.inspect_err(|e| tracing::warn!("Статистика проверок: {:#}", e)).ok();
+    let types = types.inspect_err(|e| tracing::warn!("Статистика проверок: {:#}", e)).ok();
+    for row in &mut stats.rows
+    {
+        if let Some(a) = authorities.as_ref().and_then(|list| list.iter().find(|a| a.id == row.signatory_id))
+        {
+            row.signatory_name.clone_from(&a.name);
+        }
+        if let Some(t) = types.as_ref().and_then(|list| list.iter().find(|t| t.id == row.document_type_id))
+        {
+            row.document_type_name.clone_from(&t.name);
+        }
+    }
+    Ok(Json(stats))
 }
 
 /// Отмена проверки, итоговый статус приходит событием `CheckReportUpdate`

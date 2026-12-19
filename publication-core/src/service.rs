@@ -17,6 +17,8 @@ pub struct PublicationService<T: PublicationApiClient>
     /// подписанты суммаризации меняются без перезапуска ([`Self::set_signatories`]), чтение без блокировок
     signatories: ArcSwap<Vec<SignatoryFilter>>,
     authorities: tokio::sync::Mutex<Option<(Instant, Arc<Vec<SignatoryAuthority>>)>>,
+    /// все виды документов (для наименований в статистике), кэш как у `authorities`
+    all_document_types: tokio::sync::Mutex<Option<(Instant, Arc<Vec<DocumentType>>)>>,
     /// PDF скачивается напрямую, а не через `client`: нужен лимит размера при чтении потока
     http: reqwest::Client,
     base_url: String,
@@ -65,6 +67,7 @@ impl<T: PublicationApiClient> PublicationService<T>
             client,
             signatories: ArcSwap::from_pointee(configuration.signatories),
             authorities: tokio::sync::Mutex::new(None),
+            all_document_types: tokio::sync::Mutex::new(None),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
                 // между кусками ответа, а не на весь файл: большой PDF качается долго, но без пауз
@@ -99,6 +102,19 @@ impl<T: PublicationApiClient> PublicationService<T>
         let mut list = self.client.get_signatory_authorites().await.context("Не удалось получить справочник подписантов")?;
         list.sort_by_key(|a| std::cmp::Reverse(a.weight));
         let list = Arc::new(list);
+        *cached = Some((Instant::now(), Arc::clone(&list)));
+        Ok(list)
+    }
+
+    /// Все виды документов портала (без привязки к подписанту): для наименований по id. Кэш на сутки
+    pub async fn all_document_types(&self) -> anyhow::Result<Arc<Vec<DocumentType>>>
+    {
+        let mut cached = self.all_document_types.lock().await;
+        if let Some((at, list)) = cached.as_ref() && at.elapsed() < DIRECTORY_TTL
+        {
+            return Ok(Arc::clone(list));
+        }
+        let list = Arc::new(self.client.get_documents_types(None).await.context("Не удалось получить справочник видов документов")?);
         *cached = Some((Instant::now(), Arc::clone(&list)));
         Ok(list)
     }

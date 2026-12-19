@@ -5,7 +5,7 @@ use messages::{actor::Actor, address::Address, context::Context, handler::Notifi
 use rinf::{DartSignal, RustSignal, RustSignalBinary, debug_print};
 use tokio::{spawn, task::JoinSet};
 use tracing::error;
-use crate::{client::ApiClient, configuration::Configuration, signals::{DocumentTypesRequest, DocumentTypesResponse, SaveSignatoriesRequest, SignatoriesRequest, SignatoriesResponse, SignatoryDirectoryRequest, SignatoryDirectoryResponse, CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, VerifyDocumentRequest, CheckReportRequest, CheckReportResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest, PromptsRequest, PromptsResponse, SavePromptsRequest}};
+use crate::{client::ApiClient, configuration::Configuration, signals::{DocumentTypesRequest, DocumentTypesResponse, SaveSignatoriesRequest, SignatoriesRequest, SignatoriesResponse, SignatoryDirectoryRequest, SignatoryDirectoryResponse, CancelCheckRequest, ResumeCheckRequest, CheckerSettingsRequest, CheckerSettingsResponse, SaveCheckerSettingsRequest, DeleteCheckReportRequest, DocumentRechecked, RecheckDocumentRequest, VerifyDocumentRequest, CheckReportRequest, CheckReportResponse, CheckStatsRequest, CheckStatsResponse, CheckReportsRequest, CheckReportsResponse, CheckStarted, RunChecksRequest, CalendarRequest, CalendarResponse, DocumentPublicationDateRequest, DocumentPublicationDateResponse, DocumentUpdateFailed, DocumentUpdated, ErrorSignal, PageRequest, PageResponse, UpdateDocumentRequest, PromptsRequest, PromptsResponse, SavePromptsRequest}};
 /// Actor definition that will hold state in real apps.
 pub struct ServicesActor 
 {
@@ -29,6 +29,7 @@ impl ServicesActor
     owned_tasks.spawn(Self::listen::<CheckReportsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<CheckReportRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<CancelCheckRequest>(self_addr.clone()));
+    owned_tasks.spawn(Self::listen::<CheckStatsRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<RecheckDocumentRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<VerifyDocumentRequest>(self_addr.clone()));
     owned_tasks.spawn(Self::listen::<DeleteCheckReportRequest>(self_addr.clone()));
@@ -249,6 +250,28 @@ impl Notifiable<CheckReportRequest> for ServicesActor
           report: response.report.into(),
           results: response.results.into_iter().map(Into::into).collect(),
         }.send_signal_to_dart(),
+        Err(e) => send_error(e),
+      }
+    });
+  }
+}
+
+#[async_trait]
+impl Notifiable<CheckStatsRequest> for ServicesActor
+{
+  async fn notify(&mut self, msg: CheckStatsRequest, _: &Context<Self>)
+  {
+    let client = Arc::clone(&self.client);
+    spawn(async move
+    {
+      let request = match shared::CheckStatsRequest::try_from(msg)
+      {
+        Ok(request) => request,
+        Err(e) => return send_error(e),
+      };
+      match client.check_stats(&request).await
+      {
+        Ok(response) => CheckStatsResponse::from(response).send_signal_to_dart(),
         Err(e) => send_error(e),
       }
     });

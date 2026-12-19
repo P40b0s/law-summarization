@@ -44,6 +44,12 @@ class ChecksService
     RunChecksRequest(from: _formatter.format(from), to: _formatter.format(to)).sendSignalToRust();
   }
 
+  ///Статистика проверок за период, ответ - [CheckStatsResponse]
+  void stats(DateTime from, DateTime to)
+  {
+    CheckStatsRequest(from: _formatter.format(from), to: _formatter.format(to)).sendSignalToRust();
+  }
+
   void cancel(int id)
   {
     provider.setCancelling(id);
