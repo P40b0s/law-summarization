@@ -44,6 +44,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
   bool _stampsEnabled = true;
   bool _eraseCorners = true;
   bool _titleEnabled = true;
+  bool _pagesRotation = true;
   bool _secondOpinion = true;
   bool _loaded = false;
   bool _saving = false;
@@ -84,6 +85,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       _warningTo.text = _number(s.warningTo * 100);
       _modelFrom.text = _number(s.modelFrom * 100);
       _titleEnabled = s.titleEnabled;
+      _pagesRotation = s.pagesRotation;
       _secondOpinion = s.modelSecondOpinion;
       _preamble.text = s.titlePreamble.join('\n');
       _operative.text = s.titleOperative.join('\n');
@@ -130,6 +132,7 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
       paleDarkPercent: _parse(_paleDark.text)!,
       palePagesPercent: _parse(_palePages.text)!,
       titleEnabled: _titleEnabled,
+      pagesRotation: _pagesRotation,
       warningFrom: _parse(_warningFrom.text)! / 100,
       warningTo: _parse(_warningTo.text)! / 100,
       modelSecondOpinion: _secondOpinion,
@@ -291,6 +294,16 @@ class _CheckerSettingsPanelState extends State<CheckerSettingsPanel> with Automa
           _field(_paleDark, 'Темного среди текста меньше', 'Страница бледная. Бледный скан 0-10%, таблицы тонким шрифтом 15-25%, обычный текст 60-90%', _double(0, 100), suffix: '%'),
         ),
         _field(_palePages, 'Бледных страниц не меньше', 'Документ плохого качества: отдельные бледные страницы в большом документе не считаются', _double(0, 100), suffix: '%'),
+        const SettingsSection('Страницы'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Искать повернутые страницы'),
+          subtitle: const Text('Текст лежит боком или вверх ногами (альбомная таблица отсканирована боком). Каждая страница '
+            'распознается Tesseract: проверка дня дольше и занимает распознавание суммаризации. '
+            'Число страниц PDF против карточки проверяется всегда'),
+          value: _pagesRotation,
+          onChanged: _saving ? null : (v) => setState(() => _pagesRotation = v),
+        ),
         const SettingsSection('Наименование'),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,

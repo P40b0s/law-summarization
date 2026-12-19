@@ -99,7 +99,7 @@ impl<'a> DocumentPages<'a>
         Ok((text, tokens))
     }
 
-    /// PDF документа. Ошибка скачивания или не PDF - повтор через 10 сек, больше лимита - сразу ошибка
+    /// PDF документа. Ошибка скачивания или не PDF - повтор через 10 сек, больше лимита или PDF-образа нет - сразу ошибка
     async fn load_pdf(&self) -> anyhow::Result<PdfDocument>
     {
         let eo_number = &self.card.eo_number;
@@ -116,6 +116,7 @@ impl<'a> DocumentPages<'a>
                     anyhow::Ok(Ok(pdf))
                 }
                 PdfDownload::TooLarge { size } => Ok(Err(anyhow!("PDF документа {} больше {} МБ ({} МБ, ocr.max_pdf_mb)", eo_number, max_mb, size / (1024 * 1024)))),
+                PdfDownload::Missing(missing) => Ok(Err(anyhow!("Документ {}: {}", eo_number, missing))),
             }
         };
         match load().await
@@ -588,6 +589,13 @@ impl SummarizationService
     pub async fn title_layouts(&self, pdf: &PdfDocument, page: u32, cleanup: ocr_core::PageCleanup) -> anyhow::Result<Vec<ocr_core::PageLayout>>
     {
         self.ocr.title_layouts(pdf, page, cleanup).await
+    }
+
+    /// Поворот, нужный странице для правильной ориентации текста (Tesseract без кэша): быстро в пониженном
+    /// разрешении или `precise` - в обычном ([`ocr_core::OcrEngine::rotation`])
+    pub async fn page_rotation(&self, pdf: &PdfDocument, page: u32, precise: bool) -> anyhow::Result<ocr_core::Rotation>
+    {
+        self.ocr.rotation(pdf, page, precise).await
     }
 
     /// Вопрос модели по изображению страницы для других подсервисов, ответ не кэшируется.

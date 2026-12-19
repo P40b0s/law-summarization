@@ -46,6 +46,7 @@ String checkLabel(CheckKind kind) => switch (kind)
 {
   CheckKind.blankPages => 'Пустые страницы',
   CheckKind.title => 'Наименование',
+  CheckKind.pages => 'Страницы',
 };
 
 String checkStatusLabel(CheckStatus status) => switch (status)

@@ -287,11 +287,15 @@ pub struct NamedItem
     pub name: String,
 }
 
-/// Подписанты, документы которых суммаризируются (`publication.signatories`)
+/// Подписанты суммаризации (`publication.signatories`) или проверок (`checker.signatories`)
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct SignatoriesSettings
 {
     pub signatories: Vec<SignatorySettings>,
+    /// только у проверок (`checker.signatories_exclude`): документы перечисленных подписантов не проверяются,
+    /// проверяются все остальные
+    #[serde(default)]
+    pub exclude: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

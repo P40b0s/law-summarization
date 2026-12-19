@@ -118,6 +118,8 @@ pub struct CheckerSettings
     pub speck_mm: f32,
     /// уголки вокруг наименования убираются
     pub erase_corners: bool,
+    /// поиск страниц с повернутым текстом (`shared::PagesSettings`)
+    pub pages_rotation: bool,
 }
 impl From<shared::CheckerSettings> for CheckerSettings
 {
@@ -154,6 +156,7 @@ impl From<shared::CheckerSettings> for CheckerSettings
             erase_corners: title.erase_corners,
             title_preamble: title.preamble,
             title_operative: title.operative,
+            pages_rotation: value.pages.rotation,
         }
     }
 }
@@ -199,6 +202,7 @@ impl From<CheckerSettings> for shared::CheckerSettings
                     gap_mm: value.stamps_gap_mm,
                 },
             },
+            pages: shared::PagesSettings { rotation: value.pages_rotation },
         }
     }
 }
@@ -330,7 +334,7 @@ pub struct CheckResult
     pub check: CheckKind,
     pub status: CheckStatus,
     pub message: Option<String>,
-    /// страницы, которые нужно показать оператору: пустые, а для наименования - первая
+    /// страницы, которые нужно показать оператору: пустые, повернутые, а для наименования - первая
     pub pages: Vec<u32>,
     /// страницы, которые не удалось скачать или прочитать
     pub error_pages: Vec<u32>,
@@ -366,6 +370,7 @@ impl From<shared::CheckResult> for CheckResult
                 pale_pages = pale;
                 (blank_pages, error_pages, None, Vec::new())
             }
+            Some(shared::CheckDetails::Pages { rotated_pages, error_pages, .. }) => (rotated_pages, error_pages, None, Vec::new()),
             Some(shared::CheckDetails::Title { title_similarity, differences, model, model_error: error }) =>
             {
                 // в результатах до появления model_error причина есть только в тексте сообщения
@@ -504,7 +509,7 @@ fn find_span(complex_name: &str, fragment: &str) -> Option<CardSpan>
 // enum'ы объявлены явно: `rinf gen` не видит типы, созданные макросом
 
 #[derive(Serialize, SignalPiece)]
-pub enum CheckKind { BlankPages, Title }
+pub enum CheckKind { BlankPages, Title, Pages }
 
 #[derive(Serialize, SignalPiece)]
 pub enum CheckStatus { Passed, Warning, Failed, Error, Skipped }
@@ -530,7 +535,7 @@ macro_rules! from_shared
     };
 }
 
-from_shared!(CheckKind { BlankPages, Title });
+from_shared!(CheckKind { BlankPages, Title, Pages });
 from_shared!(CheckStatus { Passed, Warning, Failed, Error, Skipped });
 from_shared!(ReportStatus { Queued, Running, Done, Failed, Cancelled });
 from_shared!(ReportTrigger { Schedule, Manual });

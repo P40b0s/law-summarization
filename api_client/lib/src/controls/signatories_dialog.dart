@@ -4,8 +4,8 @@ import 'package:api_client/src/services.dart';
 import 'package:flutter/material.dart';
 
 ///Подписанты, документы которых суммаризируются ([checks] = false: применяются без перезапуска, сразу проверяются
-///прошедшие `retro_days` дней) или проверяются ([checks] = true: пусто - все документы дня, со следующего прогона).
-///Сохраняются в config.toml
+///прошедшие `retro_days` дней) или проверяются ([checks] = true: пусто - все документы дня, со следующего прогона;
+///галочка «не проверять выбранных» - проверяются все, кроме выбранных). Сохраняются в config.toml
 Future<void> showSignatoriesDialog(BuildContext context, {bool checks = false}) =>
   showDialog(context: context, barrierDismissible: false, builder: (_) => _SignatoriesDialog(checks: checks));
 
@@ -30,6 +30,8 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
 {
   final List<StreamSubscription> _subs = [];
   List<_Edit> _items = [];
+  ///только у проверок: документы выбранных подписантов не проверяются
+  bool _exclude = false;
   bool _loaded = false;
   bool _saving = false;
   bool _changed = false;
@@ -56,7 +58,9 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
         widget.checks
           ? (response.signatories.isEmpty
               ? 'Подписанты проверок сброшены: проверяются все документы дня'
-              : 'Подписанты проверок сохранены (${response.signatories.length}), применятся со следующего прогона')
+              : response.exclude
+                ? 'Исключенные подписанты сохранены (${response.signatories.length}), применятся со следующего прогона'
+                : 'Подписанты проверок сохранены (${response.signatories.length}), применятся со следующего прогона')
           : 'Подписанты сохранены (${response.signatories.length}), документы за прошедшие дни проверяются',
         severity: ErrorSeverity.success);
       Navigator.pop(context);
@@ -65,6 +69,7 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
     setState(()
     {
       _items = [for (final s in response.signatories) _Edit(s.id, s.name, [...s.documentTypes])];
+      _exclude = response.exclude;
       _loaded = true;
     });
   }
@@ -110,7 +115,7 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
   void _save()
   {
     setState(() => _saving = true);
-    SaveSignatoriesRequest(checks: widget.checks, signatories: [
+    SaveSignatoriesRequest(checks: widget.checks, exclude: widget.checks && _exclude, signatories: [
       for (final i in _items) Signatory(id: i.id, name: i.name, documentTypes: i.types),
     ]).sendSignalToRust();
   }
@@ -130,11 +135,28 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(widget.checks
-                  ? 'Проверяются документы этих подписантов. Пустой список - все документы дня (~800-1100, включая региональные). '
-                    'Применяется со следующего прогона, на суммаризацию не влияет.'
+                  ? (_exclude
+                      ? 'Документы этих подписантов не проверяются, проверяются все остальные документы дня. '
+                        'Пустой список - все документы дня (~800-1100, включая региональные). '
+                        'Применяется со следующего прогона, на суммаризацию не влияет.'
+                      : 'Проверяются документы этих подписантов. Пустой список - все документы дня (~800-1100, включая региональные). '
+                        'Применяется со следующего прогона, на суммаризацию не влияет.')
                   : 'Обрабатываются документы этих подписантов. Изменения применяются без перезапуска, '
                     'документы за прошедшие дни (processing.retro_days) проверяются сразу после сохранения. '
                     'На проверки документов не влияет, у них свой список.'),
+                if (widget.checks)
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: _exclude,
+                    title: const Text('Не проверять выбранных'),
+                    subtitle: const Text('Документы выбранных подписантов (видов документов) игнорируются при проверке'),
+                    onChanged: _saving ? null : (v) => setState(()
+                    {
+                      _exclude = v ?? false;
+                      _changed = true;
+                    }),
+                  ),
                 const SizedBox(height: 12),
                 Expanded(
                   child: _items.isEmpty
@@ -150,7 +172,8 @@ class _SignatoriesDialogState extends State<_SignatoriesDialog>
                             subtitle: Padding(
                               padding: const EdgeInsets.only(top: 4),
                               child: item.types.isEmpty
-                                ? Text('Все виды документов', style: TextStyle(color: scheme.onSurfaceVariant))
+                                ? Text(widget.checks && _exclude ? 'Не проверяются все виды документов' : 'Все виды документов',
+                                    style: TextStyle(color: scheme.onSurfaceVariant))
                                 : Wrap(
                                     spacing: 4,
                                     runSpacing: 4,

@@ -1,7 +1,7 @@
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
 /// подбираемые параметры проверок общие с клиентом (меняются через API без перезапуска)
-pub use shared::{BlankPageSettings as BlankPageConfiguration, CheckerSettings, TitleSettings as TitleConfiguration};
+pub use shared::{BlankPageSettings as BlankPageConfiguration, CheckerSettings, PagesSettings as PagesConfiguration, TitleSettings as TitleConfiguration};
 
 /// `[checker]` - проверки документов
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -24,8 +24,11 @@ pub struct CheckerConfiguration
     pub max_pdf_mb: u32,
     pub blank_page: BlankPageConfiguration,
     pub title: TitleConfiguration,
+    pub pages: PagesConfiguration,
     /// подписанты, документы которых проверяются (как `publication.signatories`), пусто - все документы дня
     pub signatories: Vec<publication_core::SignatoryFilter>,
+    /// инверсия `signatories`: документы перечисленных подписантов (видов) не проверяются, остальные - да
+    pub signatories_exclude: bool,
 }
 
 impl Default for CheckerConfiguration
@@ -43,7 +46,9 @@ impl Default for CheckerConfiguration
             max_pdf_mb: 200,
             blank_page: BlankPageConfiguration::default(),
             title: TitleConfiguration::default(),
+            pages: PagesConfiguration::default(),
             signatories: Vec::new(),
+            signatories_exclude: false,
         }
     }
 }
@@ -65,22 +70,24 @@ impl CheckerConfiguration
         }
     }
 
-    /// Подходит ли документ под фильтр подписантов (пустой фильтр - все документы)
+    /// Подходит ли документ под фильтр подписантов (пустой фильтр - все документы). При `signatories_exclude`
+    /// подходят документы, которых нет в списке
     pub fn accepts(&self, signatory_id: &str, document_type_id: &str) -> bool
     {
-        self.signatories.is_empty() || self.signatories.iter().any(|s| s.id() == signatory_id && s.accepts(document_type_id))
+        self.signatories.is_empty()
+            || self.signatories.iter().any(|s| s.id() == signatory_id && s.accepts(document_type_id)) != self.signatories_exclude
     }
 
     /// Подбираемые параметры проверок
     pub fn settings(&self) -> CheckerSettings
     {
-        CheckerSettings { max_pdf_mb: self.max_pdf_mb, blank_page: self.blank_page, title: self.title.clone() }
+        CheckerSettings { max_pdf_mb: self.max_pdf_mb, blank_page: self.blank_page, title: self.title.clone(), pages: self.pages }
     }
 
     /// Заменяет подбираемые параметры, остальное (расписание, сроки хранения) не меняется
     pub fn with_settings(&self, settings: &CheckerSettings) -> Self
     {
-        Self { max_pdf_mb: settings.max_pdf_mb, blank_page: settings.blank_page, title: settings.title.clone(), ..self.clone() }
+        Self { max_pdf_mb: settings.max_pdf_mb, blank_page: settings.blank_page, title: settings.title.clone(), pages: settings.pages, ..self.clone() }
     }
 }
 

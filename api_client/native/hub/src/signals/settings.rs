@@ -15,6 +15,8 @@ pub struct SignatoriesResponse
 {
     pub checks: bool,
     pub signatories: Vec<Signatory>,
+    /// только у проверок: документы перечисленных подписантов не проверяются, остальные - да
+    pub exclude: bool,
     /// ответ на сохранение: применены, записаны в config.toml, запущена проверка за прошедшие дни
     pub saved: bool,
 }
@@ -25,6 +27,8 @@ pub struct SaveSignatoriesRequest
 {
     pub checks: bool,
     pub signatories: Vec<Signatory>,
+    /// только у проверок, см. [`SignatoriesResponse::exclude`]
+    pub exclude: bool,
 }
 
 /// Справочник подписантов портала (~4000), федеральные сверху

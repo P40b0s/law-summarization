@@ -43,6 +43,8 @@ str_enum!(
         BlankPages => "blank_pages",
         /// наименование из карточки против первой страницы
         Title => "title",
+        /// число страниц PDF против карточки, повернутые страницы
+        Pages => "pages",
     }
 );
 
@@ -116,6 +118,19 @@ pub enum CheckDetails
         /// второе мнение модели запрашивалось, но не получено (ошибка запроса или ответ не разобран)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_error: Option<String>,
+    },
+    Pages
+    {
+        /// страниц по карточке (`pagesCount`) и в PDF документа
+        card_pages: u32,
+        pdf_pages: u32,
+        /// страницы, текст которых повернут относительно листа (скан положен боком или вверх ногами).
+        /// Пусто и при выключенной проверке поворота
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rotated_pages: Vec<u32>,
+        /// страницы, поворот которых определить не удалось
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        error_pages: Vec<u32>,
     },
 }
 
@@ -290,6 +305,27 @@ pub struct CheckerSettings
     pub max_pdf_mb: u32,
     pub blank_page: BlankPageSettings,
     pub title: TitleSettings,
+    /// нет у старых клиентов - по умолчанию
+    #[serde(default)]
+    pub pages: PagesSettings,
+}
+
+/// `[checker.pages]` - страницы документа: число страниц PDF против карточки (всегда, без затрат) и поворот
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct PagesSettings
+{
+    /// поиск страниц с повернутым текстом: каждая страница распознается Tesseract в низком разрешении
+    /// (дольше проверка, занимает пул распознавания суммаризации)
+    pub rotation: bool,
+}
+
+impl Default for PagesSettings
+{
+    fn default() -> Self
+    {
+        Self { rotation: true }
+    }
 }
 
 /// `[checker.blank_page]` - определение пустой страницы без ИИ, по доле темных пикселей

@@ -14,9 +14,9 @@ mod pdf;
 mod tesseract;
 
 pub use detector::{DetectedClass, Detection, TitleDetector, title_layouts};
-pub use engine::OcrEngine;
+pub use engine::{OcrEngine, ROTATION_DPI};
 pub use frames::{FrameSettings, PageCleanup, despeckle, erase_frames};
-pub use orientation::{PageLayout, PageSymbol, Rotation, layout_upright, recognize_upright};
+pub use orientation::{PageLayout, PageSymbol, Rotation, layout_upright, page_rotation, recognize_upright};
 pub use pdf::{GrayPage, PdfDocument};
 pub use tesseract::{GrayImage, Layout, Recognized, Symbol, Tesseract};
 

@@ -28,6 +28,33 @@ pub enum PdfDownload
     Loaded(Bytes),
     /// файл больше лимита (`size` - заявленный размер или сколько прочитано до обрыва), в память не загружен
     TooLarge { size: u64 },
+    /// PDF-образа на портале нет: в карточке `pdfFileLength` = 0 или `file/pdf` ответил 404
+    Missing(MissingPdf),
+}
+
+/// PDF-образа нет, у документа может быть только ZIP-архив (`zip` - его размер по карточке)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingPdf
+{
+    pub zip: Option<u64>,
+}
+impl MissingPdf
+{
+    fn of(card: &PublicationDocumentCard) -> Self
+    {
+        Self { zip: card.zip_file_length.filter(|&len| len > 0).map(u64::from) }
+    }
+}
+impl std::fmt::Display for MissingPdf
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
+    {
+        match self.zip
+        {
+            Some(size) => write!(f, "PDF-образ документа не найден, есть только ZIP-архив ({} МБ)", size.div_ceil(1024 * 1024)),
+            None => f.write_str("PDF-образ документа не найден, файлов документа нет"),
+        }
+    }
 }
 impl<T: PublicationApiClient> PublicationService<T>
 {
@@ -111,10 +138,15 @@ impl<T: PublicationApiClient> PublicationService<T>
     }
 
     /// PDF документа: сканы страниц в исходном разрешении (обычно 300 dpi), текстового слоя нет.
+    /// PDF-образа нет (`pdfFileLength` = 0 или 404) - [`PdfDownload::Missing`].
     /// Больше `max_bytes` не загружается: размер проверяется по карточке (`pdfFileLength`, без запроса),
     /// по заголовку ответа и при чтении потока
     pub async fn get_pdf(&self, card: &PublicationDocumentCard, max_bytes: u64) -> anyhow::Result<PdfDownload>
     {
+        if card.pdf_file_length == 0
+        {
+            return Ok(PdfDownload::Missing(MissingPdf::of(card)));
+        }
         if u64::from(card.pdf_file_length) > max_bytes
         {
             return Ok(PdfDownload::TooLarge { size: u64::from(card.pdf_file_length) });
@@ -122,8 +154,14 @@ impl<T: PublicationApiClient> PublicationService<T>
         let eo_number = &card.eo_number;
         let mut url = reqwest::Url::parse(&[self.base_url.as_str(), "file/pdf"].concat())?;
         url.query_pairs_mut().append_pair("eoNumber", eo_number);
-        let mut response = self.http.get(url).send().await
-            .and_then(reqwest::Response::error_for_status)
+        let response = self.http.get(url).send().await
+            .with_context(|| format!("Не удалось скачать PDF документа {}", eo_number))?;
+        // 404 - файла нет (портал отдает HTML-страницу), повтор бесполезен
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(PdfDownload::Missing(MissingPdf::of(card)));
+        }
+        let mut response = response.error_for_status()
             .with_context(|| format!("Не удалось скачать PDF документа {}", eo_number))?;
         if let Some(size) = response.content_length().filter(|&size| size > max_bytes)
         {

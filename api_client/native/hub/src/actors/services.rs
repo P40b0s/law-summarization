@@ -357,7 +357,7 @@ impl Notifiable<SignatoriesRequest> for ServicesActor
       let checks = msg.checks;
       match client.signatories(checks).await
       {
-        Ok(s) => SignatoriesResponse { checks, signatories: s.signatories.into_iter().map(Into::into).collect(), saved: false }.send_signal_to_dart(),
+        Ok(s) => SignatoriesResponse { checks, exclude: s.exclude, signatories: s.signatories.into_iter().map(Into::into).collect(), saved: false }.send_signal_to_dart(),
         Err(e) => send_error(e),
       }
     });
@@ -373,10 +373,10 @@ impl Notifiable<SaveSignatoriesRequest> for ServicesActor
     spawn(async move
     {
       let checks = msg.checks;
-      let req = shared::SignatoriesSettings { signatories: msg.signatories.into_iter().map(Into::into).collect() };
+      let req = shared::SignatoriesSettings { signatories: msg.signatories.into_iter().map(Into::into).collect(), exclude: msg.exclude };
       match client.save_signatories(checks, &req).await
       {
-        Ok(s) => SignatoriesResponse { checks, signatories: s.signatories.into_iter().map(Into::into).collect(), saved: true }.send_signal_to_dart(),
+        Ok(s) => SignatoriesResponse { checks, exclude: s.exclude, signatories: s.signatories.into_iter().map(Into::into).collect(), saved: true }.send_signal_to_dart(),
         Err(e) => send_error(e),
       }
     });

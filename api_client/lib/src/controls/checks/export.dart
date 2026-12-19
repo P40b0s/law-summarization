@@ -61,6 +61,7 @@ String? _place(CheckResult result)
   final parts = [
     for (final d in result.differences) 'в карточке «${d.card}», на странице «${d.page}»',
     if (result.check == CheckKind.blankPages && result.pages.isNotEmpty) 'страницы ${result.pages.join(', ')}',
+    if (result.check == CheckKind.pages && result.pages.isNotEmpty) 'повернутые страницы ${result.pages.join(', ')}',
     if (result.errorPages.isNotEmpty) 'не прочитаны страницы ${result.errorPages.join(', ')}',
     if (result.palePages.isNotEmpty) 'бледные страницы ${result.palePages.join(', ')}',
   ];

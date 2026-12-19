@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ai_core::Priority;
-use checker_core::{PageLayout, PageModel, PdfDocument};
+use checker_core::{PageLayout, PageModel, PdfDocument, Rotation};
 use publication_core::PublicationDocumentCard;
 use summarization_core::SummarizationService;
 
@@ -32,5 +32,9 @@ impl PageModel for RecognizedPages
     async fn title_layouts(&self, pdf: &PdfDocument, page: u32, cleanup: checker_core::PageCleanup) -> anyhow::Result<Vec<PageLayout>>
     {
         self.0.title_layouts(pdf, page, cleanup).await
+    }
+    async fn page_rotation(&self, pdf: &PdfDocument, page: u32, precise: bool) -> anyhow::Result<Rotation>
+    {
+        self.0.page_rotation(pdf, page, precise).await
     }
 }

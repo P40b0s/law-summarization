@@ -70,6 +70,13 @@ pub fn recognize_upright(tesseract: &mut Tesseract, page: &GrayPage) -> anyhow::
     upright(page, |image| tesseract.recognize(image), |r| r.confidence)
 }
 
+/// Поворот, нужный странице для правильной ориентации (текст не нужен): для проверки повернутых страниц.
+/// Работает и в пониженном разрешении (`ROTATION_DPI` пула) - пороги уверенности те же
+pub fn page_rotation(tesseract: &mut Tesseract, page: &GrayPage) -> anyhow::Result<Rotation>
+{
+    Ok(upright(page, |image| tesseract.recognize(image), |r| r.confidence)?.1)
+}
+
 /// Текст страницы в правильной ориентации с рамками символов - в долях исходной (не повернутой) страницы:
 /// подходят к любому изображению этой страницы, в том числе к картинке портала в другом разрешении
 pub fn layout_upright(tesseract: &mut Tesseract, page: &GrayPage) -> anyhow::Result<PageLayout>

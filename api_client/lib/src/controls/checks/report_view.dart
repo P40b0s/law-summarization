@@ -347,11 +347,20 @@ class _ResultRow extends StatelessWidget
                     runSpacing: 4,
                     children: [
                       for (final page in result.pages)
-                        ActionChip(
-                          avatar: const Icon(Icons.description_outlined, size: 16),
-                          label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
-                          onPressed: () => service.openPage(doc, page),
-                        ),
+                        result.check == CheckKind.pages
+                          ? Tooltip(
+                              message: 'Повернутая страница: текст лежит боком или вверх ногами',
+                              child: ActionChip(
+                                avatar: const Icon(Icons.screen_rotation_alt, size: 16, color: Colors.orange),
+                                label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
+                                onPressed: () => service.openPage(doc, page),
+                              ),
+                            )
+                          : ActionChip(
+                              avatar: const Icon(Icons.description_outlined, size: 16),
+                              label: Text('стр. $page', style: const TextStyle(fontSize: 15)),
+                              onPressed: () => service.openPage(doc, page),
+                            ),
                       for (final page in result.palePages)
                         Tooltip(
                           message: 'Бледная страница: плохое качество скана',

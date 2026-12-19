@@ -19,7 +19,7 @@ use futures::StreamExt;
 use arc_swap::ArcSwap;
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use publication_core::{PdfDownload, PortalService, PublicationDocumentCard};
-pub use ocr_core::{FrameSettings, PageCleanup, PageLayout, PdfDocument};
+pub use ocr_core::{FrameSettings, PageCleanup, PageLayout, PdfDocument, Rotation};
 use shared::{CheckReportInfo, CheckReportResponse, DocumentRecheckInfo, ReportStatus, ReportTrigger};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
@@ -88,6 +88,13 @@ pub trait PageModel: Send + Sync + 'static
     fn title_layouts(&self, _pdf: &PdfDocument, _page: u32, _cleanup: PageCleanup) -> impl Future<Output = anyhow::Result<Vec<PageLayout>>> + Send
     {
         async { Ok(Vec::new()) }
+    }
+    /// поворот, нужный странице для правильной ориентации текста (Tesseract без кэша): быстро в пониженном
+    /// разрешении (часть повернутых страниц пропускается) или `precise` - в обычном.
+    /// По умолчанию поворот не определяется - страницы считаются ровными
+    fn page_rotation(&self, _pdf: &PdfDocument, _page: u32, _precise: bool) -> impl Future<Output = anyhow::Result<Rotation>> + Send
+    {
+        async { Ok(Rotation::None) }
     }
 }
 
@@ -254,17 +261,23 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         info!("Параметры проверок изменены: {:?}", settings);
     }
 
-    /// Подписанты, документы которых проверяются, пусто - все документы дня
-    pub fn signatories(&self) -> Vec<publication_core::SignatoryFilter>
+    /// Подписанты проверок (пусто - все документы дня) и `exclude`: документы перечисленных не проверяются
+    pub fn signatories(&self) -> (Vec<publication_core::SignatoryFilter>, bool)
     {
-        self.configuration.load().signatories.clone()
+        let cfg = self.configuration.load();
+        (cfg.signatories.clone(), cfg.signatories_exclude)
     }
 
     /// Новые подписанты (уже проверенные), применяются со следующего прогона
-    pub fn set_signatories(&self, signatories: Vec<publication_core::SignatoryFilter>)
+    pub fn set_signatories(&self, signatories: Vec<publication_core::SignatoryFilter>, exclude: bool)
     {
-        info!("Подписанты проверок изменены: {}", if signatories.is_empty() { "все документы".to_owned() } else { signatories.len().to_string() });
-        self.configuration.rcu(|current| CheckerConfiguration { signatories: signatories.clone(), ..CheckerConfiguration::clone(current) });
+        info!("Подписанты проверок изменены: {}", match (signatories.is_empty(), exclude)
+        {
+            (true, _) => "все документы".to_owned(),
+            (false, false) => format!("проверяются {}", signatories.len()),
+            (false, true) => format!("не проверяются {}", signatories.len()),
+        });
+        self.configuration.rcu(|current| CheckerConfiguration { signatories: signatories.clone(), signatories_exclude: exclude, ..CheckerConfiguration::clone(current) });
     }
 
     /// Подписка на изменения отчетов и итоги повторных проверок
@@ -543,14 +556,15 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
         {
             info!("Отчет проверки {}: {} документов уже проверено, продолжение", job.report_id, checked.len());
         }
-        // фильтр подписантов проверок (пусто - все документы дня); снимок на весь прогон. Уже проверенные
+        // фильтр подписантов проверок (пусто - все документы дня, `signatories_exclude` - кроме перечисленных); снимок на весь прогон. Уже проверенные
         // остаются в отчете, даже если список подписантов сменился: их результаты в отчете и в счетчиках
         let filter = self.configuration.load_full();
         if !filter.signatories.is_empty()
         {
             let found = documents.len();
             documents.retain(|d| checked.contains(&d.eo_number) || filter.accepts(&d.signatory_authority_id, &d.document_type_id));
-            info!("Отчет проверки {}: подписанты проверок - {} из {} документов", job.report_id, documents.len(), found);
+            info!("Отчет проверки {}: подписанты проверок{} - {} из {} документов", job.report_id,
+                if filter.signatories_exclude { " (исключение)" } else { "" }, documents.len(), found);
         }
         // прогресс по страницам документов (проверяются все страницы PDF). Прогресс проверенных пересчитывается
         // так же (до обновления сервиса у длинных документов считалась только первая страница)
@@ -609,20 +623,30 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                 {
                     kinds.push(shared::CheckKind::Title);
                 }
+                kinds.push(shared::CheckKind::Pages);
                 return kinds.into_iter().map(|kind| Outcome::new(kind, shared::CheckStatus::Error, Some(message.clone()), None)).collect();
             }
         };
-        // пустые страницы - CPU, наименование - Tesseract и модель: выполняются одновременно
+        // пустые страницы - CPU, наименование - Tesseract и модель, поворот страниц - пул Tesseract: выполняются одновременно
         let blank = checks::blank_pages::run(&pdf, card, cfg.blank_page, cfg.pages_parallel);
-        if !cfg.title.enabled
+        let title = async
         {
-            return vec![blank.await];
-        }
-        let (blank, title) = tokio::join!(blank, checks::title::run(&*self.texts, card, &pdf, &cfg.title, fresh));
-        vec![blank, title]
+            match cfg.title.enabled
+            {
+                true => Some(checks::title::run(&*self.texts, card, &pdf, &cfg.title, fresh).await),
+                false => None,
+            }
+        };
+        let pages = checks::pages::run(&*self.texts, &pdf, card, cfg.pages, cfg.pages_parallel);
+        let (blank, title, pages) = tokio::join!(blank, title, pages);
+        let mut outcomes = Vec::with_capacity(3);
+        outcomes.push(blank);
+        outcomes.extend(title);
+        outcomes.push(pages);
+        outcomes
     }
 
-    /// PDF документа: больше `max_pdf_mb` - ошибка сразу, ошибка загрузки или не PDF - повтор через 5 сек
+    /// PDF документа: больше `max_pdf_mb` или PDF-образа нет (только ZIP или ничего) - ошибка сразу, ошибка загрузки или не PDF - повтор через 5 сек
     async fn load_pdf(&self, card: &PublicationDocumentCard, max_pdf_mb: u32) -> anyhow::Result<PdfDocument>
     {
         let max_bytes = u64::from(max_pdf_mb) * 1024 * 1024;
@@ -633,6 +657,7 @@ impl<S: DocumentSource, T: PageModel> CheckerService<S, T>
                 PdfDownload::Loaded(data) => anyhow::Ok(Ok(PdfDocument::open(data)?)),
                 PdfDownload::TooLarge { size } => Ok(Err(anyhow::anyhow!("PDF документа больше {} МБ ({} МБ, checker.max_pdf_mb), документ не проверяется",
                     max_pdf_mb, size.div_ceil(1024 * 1024)))),
+                PdfDownload::Missing(missing) => Ok(Err(anyhow::anyhow!("{}, документ не проверяется", missing))),
             }
         };
         match load().await
@@ -1003,18 +1028,23 @@ mod tests
         let mut events = service.subscribe();
         let day = Local::now().date_naive() - Days::new(1);
         // у тестовых карточек подписант "s", вид "t"
-        for (filter, expected) in [
-            (vec![], 2),
-            (vec![SignatoryFilter::All("другой".to_owned())], 0),
-            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["другой".to_owned()] }], 0),
-            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["t".to_owned()] }], 2),
+        for (filter, exclude, expected) in [
+            (vec![], false, 2),
+            (vec![], true, 2),
+            (vec![SignatoryFilter::All("другой".to_owned())], false, 0),
+            (vec![SignatoryFilter::All("другой".to_owned())], true, 2),
+            (vec![SignatoryFilter::All("s".to_owned())], true, 0),
+            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["другой".to_owned()] }], false, 0),
+            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["другой".to_owned()] }], true, 2),
+            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["t".to_owned()] }], false, 2),
+            (vec![SignatoryFilter::Types { id: "s".to_owned(), document_types: vec!["t".to_owned()] }], true, 0),
         ]
         {
-            service.set_signatories(filter.clone());
-            assert_eq!(service.signatories(), filter);
+            service.set_signatories(filter.clone(), exclude);
+            assert_eq!(service.signatories(), (filter.clone(), exclude));
             let id = service.run_manual(day, day).await.unwrap();
             let report = wait_for(&mut events, |r| r.id == id && r.status == ReportStatus::Done).await;
-            assert_eq!(report.documents, expected, "{filter:?}");
+            assert_eq!(report.documents, expected, "{filter:?} exclude={exclude}");
         }
         for suffix in ["", "-wal", "-shm"]
         {
@@ -1165,7 +1195,7 @@ mod tests
         let started = std::time::Instant::now();
         let outcomes = service.check_document(&store::test_card("1"), false).await;
         assert!(started.elapsed() < Duration::from_secs(5), "без повтора");
-        assert_eq!(outcomes.iter().map(|o| o.check).collect::<Vec<_>>(), [shared::CheckKind::BlankPages, shared::CheckKind::Title]);
+        assert_eq!(outcomes.iter().map(|o| o.check).collect::<Vec<_>>(), [shared::CheckKind::BlankPages, shared::CheckKind::Title, shared::CheckKind::Pages]);
         for outcome in &outcomes
         {
             assert_eq!(outcome.status, shared::CheckStatus::Error);
@@ -1175,6 +1205,105 @@ mod tests
         {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
+    }
+
+    /// PDF-образа нет (только ZIP или ничего) - обе проверки `error` сразу, без повтора
+    struct NoPdf(publication_core::MissingPdf);
+    impl DocumentSource for NoPdf
+    {
+        async fn documents(&self, _: NaiveDate) -> anyhow::Result<Vec<PublicationDocumentCard>>
+        {
+            Ok(vec![store::test_card("1")])
+        }
+        async fn document(&self, eo_number: &str) -> anyhow::Result<PublicationDocumentCard>
+        {
+            Ok(store::test_card(eo_number))
+        }
+        async fn pdf(&self, _: &PublicationDocumentCard, _: u64) -> anyhow::Result<publication_core::PdfDownload>
+        {
+            Ok(publication_core::PdfDownload::Missing(self.0))
+        }
+    }
+    impl PageModel for NoPdf
+    {
+        async fn page_text(&self, _: &PublicationDocumentCard, _: &PdfDocument, _: u32, _: bool) -> anyhow::Result<String>
+        {
+            panic!("без PDF наименование не проверяется")
+        }
+        async fn ask_page(&self, _: &PublicationDocumentCard, _: u32, _: &str, _: Option<&serde_json::Value>) -> anyhow::Result<String>
+        {
+            panic!("без PDF наименование не проверяется")
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_pdf_is_error()
+    {
+        for (zip, expected) in [(Some(5 * 1024 * 1024), "есть только ZIP-архив (5 МБ)"), (None, "файлов документа нет")]
+        {
+            let path = std::env::temp_dir().join(format!("checker-no-pdf-{}-{}.sq3", std::process::id(), zip.is_some()));
+            let configuration = CheckerConfiguration { scheduled: false, ..CheckerConfiguration::default() };
+            let source = Arc::new(NoPdf(publication_core::MissingPdf { zip }));
+            let service = CheckerService::start(configuration, Arc::clone(&source), source, path.to_str().unwrap()).await.unwrap();
+            let started = std::time::Instant::now();
+            let outcomes = service.check_document(&store::test_card("1"), false).await;
+            assert!(started.elapsed() < Duration::from_secs(5), "без повтора");
+            assert_eq!(outcomes.iter().map(|o| o.check).collect::<Vec<_>>(), [shared::CheckKind::BlankPages, shared::CheckKind::Title, shared::CheckKind::Pages]);
+            for outcome in &outcomes
+            {
+                assert_eq!(outcome.status, shared::CheckStatus::Error);
+                let message = outcome.message.as_deref().unwrap();
+                assert!(message.starts_with("PDF-образ документа не найден") && message.contains(expected), "{}", message);
+            }
+            for suffix in ["", "-wal", "-shm"]
+            {
+                let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+            }
+        }
+    }
+
+    /// Выгрузка PDF документов за дни в каталог (`<eo>.pdf`) - выборка для замеров распознавания и ориентации
+    /// (`cargo run -p ocr-core --release --example orient -- <каталог>`). Дни: PDF_DAYS="2026-11-25 2026-11-26",
+    /// не больше PDF_DOCS=60 документов на день (по одному от органа), PDF_MAX_PAGES=60 страниц у документа.
+    /// Число страниц PDF сверяется с карточкой, расхождения печатаются
+    #[tokio::test]
+    #[ignore = "ходит на pravo.gov.ru, запуск: PDF_DIR=... cargo test -p checker-core download_pdfs -- --ignored --nocapture"]
+    async fn download_pdfs()
+    {
+        let dir = std::path::PathBuf::from(std::env::var("PDF_DIR").expect("PDF_DIR - каталог для PDF"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let days = std::env::var("PDF_DAYS").unwrap_or_else(|_| "2026-11-25 2026-11-26".to_owned());
+        let limit: usize = std::env::var("PDF_DOCS").map(|n| n.parse().unwrap()).unwrap_or(60);
+        let max_pages: u32 = std::env::var("PDF_MAX_PAGES").map(|n| n.parse().unwrap()).unwrap_or(60);
+        let source = publication_core::PortalService::create_reqwest_service(publication_core::test_configuration());
+        let (mut saved, mut pages) = (0, 0);
+        for day in days.split_whitespace()
+        {
+            let docs = DocumentSource::documents(&source, day.parse().unwrap()).await.unwrap();
+            let mut authorities = HashSet::new();
+            let selected: Vec<_> = docs.iter()
+                .filter(|d| d.pages_count <= max_pages && authorities.insert(d.signatory_authority_id.clone()))
+                .take(limit).collect();
+            println!("{}: документов {}, выгружается {}", day, docs.len(), selected.len());
+            for doc in selected
+            {
+                let path = dir.join(format!("{}.pdf", doc.eo_number));
+                let data = match DocumentSource::pdf(&source, doc, 200 * 1024 * 1024).await
+                {
+                    Ok(PdfDownload::Loaded(data)) => data,
+                    other => { println!("  {}: PDF не получен: {:?}", doc.eo_number, other.err()); continue; }
+                };
+                let count = PdfDocument::open(data.clone()).map(|pdf| pdf.page_count()).unwrap_or(0);
+                if count != doc.pages_count as usize
+                {
+                    println!("  {}: страниц в PDF {}, в карточке {}", doc.eo_number, count, doc.pages_count);
+                }
+                std::fs::write(&path, &data).unwrap();
+                saved += 1;
+                pages += count;
+            }
+        }
+        println!("сохранено {} PDF, {} страниц в {}", saved, pages, dir.display());
     }
 
     #[test]

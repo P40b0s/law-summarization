@@ -6,7 +6,7 @@ mod service;
 
 pub use configuration::{PublicationConfiguration, SignatoryFilter, test_configuration};
 pub use publication_client::{DocumentType, PublicationApiClient, PublicationDocumentCard, ReqwestPublicationApiClient, SignatoryAuthority};
-pub use service::{PdfDownload, PublicationService};
+pub use service::{MissingPdf, PdfDownload, PublicationService};
 
 /// Сервис портала на reqwest-клиенте, его используют все подсервисы
 pub type PortalService = PublicationService<ReqwestPublicationApiClient>;

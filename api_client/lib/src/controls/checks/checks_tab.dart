@@ -1,5 +1,6 @@
 import 'package:api_client/src/bindings/signals/signals.dart';
 import 'package:api_client/src/controls/checks/check_style.dart';
+import 'package:api_client/src/controls/checks/period_dialog.dart';
 import 'package:api_client/src/controls/checks/report_view.dart';
 import 'package:api_client/src/controls/signatories_dialog.dart';
 import 'package:api_client/src/controls/image_viewer.dart';
@@ -69,13 +70,12 @@ class ReportsPanel extends StatelessWidget
   {
     final today = DateUtils.dateOnly(DateTime.now());
     final yesterday = today.subtract(const Duration(days: 1));
-    final range = await showDateRangePicker(
-      context: context,
-      firstDate: today.subtract(const Duration(days: 365)),
+    final range = await showCheckPeriodDialog(
+      context,
+      //глубина выбора - 5 лет, длину периода ограничивает сервер (checker.max_period_days)
+      firstDate: DateTime(today.year - 5, today.month, today.day),
       lastDate: today,
-      initialDateRange: DateTimeRange(start: yesterday, end: yesterday),
-      helpText: 'Документы, опубликованные за период',
-      saveText: 'Проверить',
+      initial: DateTimeRange(start: yesterday, end: yesterday),
     );
     if (range != null && context.mounted)
     {

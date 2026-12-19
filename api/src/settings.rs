@@ -20,7 +20,7 @@ pub enum SignatoriesTarget
 {
     /// `publication.signatories`
     Summarization,
-    /// `checker.signatories`, пусто - все документы дня
+    /// `checker.signatories`, пусто - все документы дня, `checker.signatories_exclude` - кроме перечисленных
     Checks,
 }
 
@@ -98,19 +98,20 @@ impl SettingsService
     /// Подписанты суммаризации или проверок с наименованиями из справочника портала
     pub async fn signatories(&self, target: SignatoriesTarget) -> SignatoriesSettings
     {
-        let filters = match target
+        let (filters, exclude) = match target
         {
-            SignatoriesTarget::Summarization => self.publication.signatories().to_vec(),
+            SignatoriesTarget::Summarization => (self.publication.signatories().to_vec(), false),
             SignatoriesTarget::Checks => self.checker.signatories(),
         };
-        self.named(&filters).await
+        self.named(&filters, exclude).await
     }
 
     /// Проверяет по справочнику, сохраняет в файл и применяет. Суммаризация сразу проверяет прошедшие `retro_days`
     /// дней: документы добавленных подписантов обрабатываются и за них, а не только с сегодняшнего.
-    /// Проверки - со следующего прогона, пустой список - все документы дня
+    /// Проверки - со следующего прогона, пустой список - все документы дня, `exclude` - все, кроме перечисленных
     pub async fn save_signatories(&self, target: SignatoriesTarget, settings: SignatoriesSettings) -> Result<SignatoriesSettings, SaveError>
     {
+        let exclude = settings.exclude;
         let filters: Vec<SignatoryFilter> = settings.signatories.into_iter()
             .map(|s| match s.document_types.is_empty()
             {
@@ -122,6 +123,10 @@ impl SettingsService
         if filters.is_empty() && target == SignatoriesTarget::Summarization
         {
             errors.push("Нет подписантов - суммаризации нечего обрабатывать".to_owned());
+        }
+        if exclude && target == SignatoriesTarget::Summarization
+        {
+            errors.push("Исключение подписантов есть только у проверок".to_owned());
         }
         if filters.iter().any(|s| s.id().trim().is_empty())
         {
@@ -150,13 +155,22 @@ impl SettingsService
             return Err(SaveError::Invalid(errors));
         }
         // наименования - в комментарии файла, без них id в config.toml нечитаемы
-        let named = self.named(&filters).await;
+        let named = self.named(&filters, exclude).await;
         let (section, env) = match target
         {
             SignatoriesTarget::Summarization => ("publication", "APP_PUBLICATION__"),
             SignatoriesTarget::Checks => ("checker", "APP_CHECKER__"),
         };
-        self.edit_file(|document| write_signatories(table(document.as_table_mut(), section)?, &filters, &named)).await?;
+        self.edit_file(|document|
+        {
+            let section = table(document.as_table_mut(), section)?;
+            write_signatories(section, &filters, &named)?;
+            if target == SignatoriesTarget::Checks
+            {
+                set(section, "signatories_exclude", exclude.into());
+            }
+            Ok(())
+        }).await?;
         match target
         {
             SignatoriesTarget::Summarization =>
@@ -164,7 +178,7 @@ impl SettingsService
                 self.publication.set_signatories(filters);
                 self.summarization.request_retro_check();
             }
-            SignatoriesTarget::Checks => self.checker.set_signatories(filters),
+            SignatoriesTarget::Checks => self.checker.set_signatories(filters, exclude),
         }
         info!("Подписанты ({}) сохранены в {}: {}", section, self.path.display(), named.signatories.len());
         warn_env_overrides(env);
@@ -172,7 +186,7 @@ impl SettingsService
     }
 
     /// Наименования подписантов и видов документов. Ошибка справочника - пустые наименования, не ошибка
-    async fn named(&self, filters: &[SignatoryFilter]) -> SignatoriesSettings
+    async fn named(&self, filters: &[SignatoryFilter], exclude: bool) -> SignatoriesSettings
     {
         let directory = match self.publication.signatory_authorities().await
         {
@@ -203,7 +217,7 @@ impl SettingsService
             };
             signatories.push(SignatorySettings { id: filter.id().to_owned(), name, document_types });
         }
-        SignatoriesSettings { signatories }
+        SignatoriesSettings { signatories, exclude }
     }
 
     pub async fn directory_signatories(&self) -> anyhow::Result<Vec<NamedItem>>
@@ -309,6 +323,8 @@ fn write_checker(document: &mut DocumentMut, settings: &CheckerSettings) -> anyh
     set(table_stamps, "side_fill_percent", float(stamps.side_fill_percent));
     set(table_stamps, "min_sides", i64::from(stamps.min_sides).into());
     set(table_stamps, "gap_mm", float(stamps.gap_mm));
+    let table_pages = table(checker, "pages")?;
+    set(table_pages, "rotation", settings.pages.rotation.into());
     Ok(())
 }
 
@@ -476,7 +492,7 @@ mod tests
             SignatorySettings { id: "225698f1".to_owned(), name: "Президент Российской Федерации".to_owned(), document_types: vec![] },
             SignatorySettings { id: "8005d8c9".to_owned(), name: "Правительство Российской Федерации".to_owned(),
                 document_types: vec![NamedItem { id: "fd5a8766".to_owned(), name: "Постановление".to_owned() }] },
-        ]};
+        ], exclude: false };
         write_signatories(table(document.as_table_mut(), "publication").unwrap(), &filters, &named).unwrap();
         let written = document.to_string();
         assert!(written.contains("    # Президент Российской Федерации\n    \"225698f1\","), "{written}");

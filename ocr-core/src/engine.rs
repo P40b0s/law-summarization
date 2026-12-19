@@ -8,10 +8,15 @@ use anyhow::{Context, anyhow};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::{GrayPage, PageCleanup, PageLayout, PdfDocument, Rotation, Tesseract, TitleDetector, layout_upright, recognize_upright, title_layouts};
+use crate::{GrayPage, PageCleanup, PageLayout, PdfDocument, Rotation, Tesseract, TitleDetector, layout_upright, page_rotation, recognize_upright, title_layouts};
 
 /// разрешение отрисовки страниц: Tesseract рассчитан на 300 dpi, сканы портала в основном такие
 const OCR_DPI: u32 = 300;
+/// разрешение быстрого поиска повернутых страниц (проверка всех страниц документа). Замер 2026-12-19
+/// (1514 страниц 180 документов, `examples/orient`, эталон - 300 dpi): 0.59 с на страницу против 0.81,
+/// документы с повернутыми страницами найдены все (8 из 8), но страниц пропущено 19 из 72 (у порога уверенности),
+/// поэтому найденный документ перепроверяется в `OCR_DPI`. 100 dpi пропускает документы (6 из 8)
+pub const ROTATION_DPI: u32 = 150;
 
 struct Job
 {
@@ -28,6 +33,8 @@ enum Respond
     Layout(oneshot::Sender<anyhow::Result<PageLayout>>, PageCleanup),
     /// вырезки наименования, найденные детектором ([`title_layouts`])
     TitleCrops(oneshot::Sender<anyhow::Result<Vec<PageLayout>>>, PageCleanup),
+    /// только поворот страницы, в `ROTATION_DPI` или `OCR_DPI` (`precise`)
+    Rotation(oneshot::Sender<anyhow::Result<Rotation>>, bool),
 }
 
 /// Распознавание страниц PDF. Клонирование дешевое, все клоны работают с одним пулом.
@@ -99,6 +106,16 @@ impl OcrEngine
         result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
     }
 
+    /// Поворот, нужный странице `page` для правильной ориентации ([`page_rotation`]): `Rotation::None` - текст
+    /// расположен правильно. Текст не возвращается. Страница распознается в `ROTATION_DPI` (быстро, но часть
+    /// повернутых страниц у порога пропускается), `precise` - в `OCR_DPI`
+    pub async fn rotation(&self, pdf: &PdfDocument, page: u32, precise: bool) -> anyhow::Result<Rotation>
+    {
+        let (respond, result) = oneshot::channel();
+        self.send(pdf, page, Respond::Rotation(respond, precise))?;
+        result.await.map_err(|_| anyhow!("Поток распознавания завершился аварийно"))?
+    }
+
     fn send(&self, pdf: &PdfDocument, page: u32, respond: Respond) -> anyhow::Result<()>
     {
         self.jobs.send(Job { pdf: pdf.clone(), page, respond }).map_err(|_| anyhow!("Пул распознавания остановлен"))
@@ -120,7 +137,7 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>, detector: Option<&TitleDetector
         {
             Respond::Text(respond) =>
             {
-                let result = guarded(&mut tesseract, &job.pdf, job.page, |t, image|
+                let result = guarded(&mut tesseract, &job.pdf, job.page, OCR_DPI, |t, image|
                 {
                     let (recognized, rotation) = recognize_upright(t, image)?;
                     if rotation != Rotation::None
@@ -133,7 +150,7 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>, detector: Option<&TitleDetector
             }
             Respond::Layout(respond, cleanup) =>
             {
-                let result = guarded(&mut tesseract, &job.pdf, job.page, |t, image|
+                let result = guarded(&mut tesseract, &job.pdf, job.page, OCR_DPI, |t, image|
                 {
                     let (frames, corners, specks) = cleanup.apply(image);
                     if frames > 0 || corners > 0 || specks > 0
@@ -148,23 +165,28 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>, detector: Option<&TitleDetector
             {
                 let result = match detector
                 {
-                    Some(detector) => guarded(&mut tesseract, &job.pdf, job.page, |t, image| title_layouts(t, detector, image, &cleanup)),
+                    Some(detector) => guarded(&mut tesseract, &job.pdf, job.page, OCR_DPI, |t, image| title_layouts(t, detector, image, &cleanup)),
                     None => Ok(Vec::new()),
                 };
                 let _ = respond.send(result);
+            }
+            Respond::Rotation(respond, precise) =>
+            {
+                let dpi = if precise { OCR_DPI } else { ROTATION_DPI };
+                let _ = respond.send(guarded(&mut tesseract, &job.pdf, job.page, dpi, |t, image| page_rotation(t, image)));
             }
         }
     }
 }
 
-/// Отрисовка страницы и распознавание `work` экземпляром потока (создается при первой странице).
+/// Отрисовка страницы в `dpi` и распознавание `work` экземпляром потока (создается при первой странице).
 /// Паника в Tesseract или hayro не убивает поток пула: задача получает ошибку, экземпляр пересоздается
-fn guarded<T>(tesseract: &mut Option<Tesseract>, pdf: &PdfDocument, page: u32,
+fn guarded<T>(tesseract: &mut Option<Tesseract>, pdf: &PdfDocument, page: u32, dpi: u32,
     work: impl FnOnce(&mut Tesseract, &mut GrayPage) -> anyhow::Result<T>) -> anyhow::Result<T>
 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
     {
-        let mut image = pdf.render_gray(page, OCR_DPI)?;
+        let mut image = pdf.render_gray(page, dpi)?;
         let instance = match tesseract
         {
             Some(t) => t,
@@ -215,5 +237,12 @@ mod tests
         assert_eq!(words(&layout.text), a);
         assert!(layout.symbols.iter().all(|s| s.rect.iter().all(|v| (0.0..=1.0).contains(v)) && s.rect[0] < s.rect[2]));
         assert!(engine.layout(&ccitt, 5, PageCleanup::default()).await.is_err());
+        // поворот: обычная страница - без поворота, страница с таблицей боком - поворот
+        let table = fixture("rotated_table.pdf");
+        for precise in [false, true]
+        {
+            assert_eq!(engine.rotation(&ccitt, 1, precise).await.unwrap(), Rotation::None);
+            assert_eq!(engine.rotation(&table, 1, precise).await.unwrap(), Rotation::Cw90, "precise {precise}");
+        }
     }
 }
